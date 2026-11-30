@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from .sync import sync_sections
+
 import re
 from bisect import bisect_right
 
@@ -803,6 +805,28 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
     }
 
 
+def screen_sections(analysis: dict, clip: dict, start: float, end: float, offset: float):
+    """Map a constant-offset camera interval to the covering sections of each extra track."""
+    candidates = []
+    for i, screen in enumerate(analysis.get("screens") or []):
+        sync = screen["sync"]
+        if not sync.get("ok") or sync["mic"] != clip["sync"]["mic"]:
+            continue
+        for a, b, s_offset in sync_sections(screen, 0, screen["duration"]):
+            shift = offset - s_offset
+            lo, hi = max(start, a - shift), min(end, b - shift)
+            if hi > lo:
+                candidates.append((lo, hi, screen.get("track", 0), i, shift))
+    cuts = sorted({start, end, *(p for lo, hi, *_ in candidates for p in (lo, hi))})
+    for a, b in zip(cuts, cuts[1:]):
+        mid = (a + b) / 2
+        best = {}
+        for lo, hi, track, i, shift in candidates:
+            if lo <= mid < hi:
+                best.setdefault(track, (i, a + shift))
+        yield a, b, [[i, at] for i, at in best.values()]
+
+
 def _attach_screens(analysis: dict, timeline: list[dict]) -> None:
     """Для каждого куска находим тот же момент на каждой дополнительной дорожке (через время микрофона).
     it["scr"] = [[номер файла, время в нём], …] — по одному на дорожку."""
@@ -815,7 +839,8 @@ def _attach_screens(analysis: dict, timeline: list[dict]) -> None:
         sy = c["sync"]
         if not sy.get("ok"):
             continue
-        mic_t = it["in"] + sy["offset"]
+        offset = next(sync_sections(c, it["in"], it["out"]), (0, 0, sy["offset"]))[2]
+        mic_t = it["in"] + offset
         dur = it["out"] - it["in"]
         best: dict[int, tuple] = {}
         for si, sc in enumerate(screens):

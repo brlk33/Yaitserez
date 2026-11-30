@@ -12,9 +12,28 @@ import numpy as np
 
 from . import cutter, takes
 from .i18n import L
-from .media import MediaInfo, browser_playable, ffmpeg, load_audio, run
+from .media import MediaInfo, browser_playable, extra_streams, ffmpeg, load_audio, run, set_voice, voice_of
 from .paths import cache_dir
-from .sync import sync_videos
+from .sync import sync_sections, sync_videos
+
+
+def _sync_record(result):
+    return {**result.mapping(), "points": result.points}
+
+
+def aligned_audio(clip: dict, mic: dict, sr: int = 16000) -> np.ndarray:
+    """Place the microphone on the source-video clock before analyzing speech."""
+    if not clip.get("sync_points"):
+        return load_audio(mic["path"], sr, clip["sync"]["offset"], clip["duration"])
+    result = np.zeros(round(clip["duration"] * sr), dtype=np.float32)
+    for start, end, offset in sync_sections(clip, 0, clip["duration"]):
+        left, right = round(start * sr), round(end * sr)
+        if right <= left:
+            continue
+        audio = load_audio(mic["path"], sr, left / sr + offset, (right - left) / sr)
+        count = min(right - left, len(audio))
+        result[left:left + count] = audio[:count]
+    return result
 
 
 class Cancelled(Exception):
@@ -41,7 +60,15 @@ def _key(*parts) -> str:
 
 def _file_sig(path: str) -> str:
     st = os.stat(path)
-    return f"{os.path.abspath(path)}:{st.st_size}:{int(st.st_mtime)}"
+    voice = voice_of(path)
+    # речь не из первого звукового потока — другой звук, другие кеши
+    return f"{os.path.abspath(path)}:{st.st_size}:{int(st.st_mtime)}" + (f":a{voice}" if voice else "")
+
+
+def _amap(path: str, index: int = 0) -> list[str]:
+    """-map звука с речью для ffmpeg, если в файле несколько звуковых потоков."""
+    voice = voice_of(path)
+    return [] if voice is None else ["-map", f"{index}:a:{voice}"]
 
 
 def _clip_dict(v: MediaInfo) -> dict:
@@ -49,6 +76,7 @@ def _clip_dict(v: MediaInfo) -> dict:
         "path": v.path, "name": v.name, "duration": v.duration, "has_video": v.has_video, "has_audio": v.has_audio,
         "width": v.width, "height": v.height, "fps_num": v.fps_num, "fps_den": v.fps_den,
         "sample_rate": v.sample_rate, "channels": v.channels, "audio_channels": v.audio_channels, "direct": browser_playable(v),
+        "stream_levels": v.stream_levels, "voice": v.voice,
     }
 
 
@@ -67,9 +95,9 @@ def make_proxy(clip: dict, mic: dict | None, offset: float, out: str, cancelled=
         else:
             audio_in = ["-i", mic["path"]]
             afilter = ["-af", f"adelay={int(round(-offset * 1000))}:all=1"]
-        amap = "1:a:0"
+        amap = f"1:a:{voice_of(mic['path']) or 0}"
     elif clip["has_audio"]:
-        amap = "0:a:0"
+        amap = f"0:a:{voice_of(clip['path']) or 0}"
     tail = (["-map", "0:v:0"] + (["-map", amap] if amap else []) + afilter +
             ["-t", f"{clip['duration']:.3f}", "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart"])
     nvenc = ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "vbr", "-cq", "30", "-g", "12", "-bf", "0"]
@@ -107,7 +135,7 @@ def make_audio_proxy(clip: dict, mic: dict, offset: float, out: str) -> None:
     else:
         args += ["-i", mic["path"]]
         af = ["-af", f"adelay={int(round(-offset * 1000))}:all=1"]
-    args += af + ["-t", f"{clip['duration']:.3f}", "-vn", "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+    args += _amap(mic["path"]) + af + ["-t", f"{clip['duration']:.3f}", "-vn", "-c:a", "aac", "-b:a", "160k", "-ac", "2",
                   "-movflags", "+faststart", out]
     p = run(args)
     if p.returncode != 0 or not os.path.isfile(out):
@@ -115,6 +143,89 @@ def make_audio_proxy(clip: dict, mic: dict, offset: float, out: str) -> None:
 
 
 BROWSER_AUDIO = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
+_mic_preview_lock = threading.Lock()
+
+
+def microphone_preview(mic: dict) -> str:
+    """Return browser-compatible audio on the original microphone time axis."""
+    path = mic["path"]
+    if os.path.splitext(path)[1].lower() in BROWSER_AUDIO:
+        return path
+    target = os.path.join(cache_dir(), "syncmic_" + _key(_file_sig(path), 1) + ".m4a")
+    with _mic_preview_lock:
+        if not os.path.isfile(target):
+            tmp = target + ".tmp.m4a"
+            try:
+                make_audio_proxy(mic, mic, 0, tmp)
+                os.replace(tmp, target)
+            finally:
+                if os.path.isfile(tmp):
+                    os.unlink(tmp)
+    return target
+
+
+def aligned_preview(clip: dict, mic: dict) -> str:
+    """Cache stereo audio on the video clock, with a short fade at each offset jump."""
+    key = _key("aligned-preview-2", _file_sig(mic["path"]), clip["duration"],
+               clip["sync"]["offset"], clip.get("sync_points"))
+    target = os.path.join(cache_dir(), "aligned_" + key + ".m4a")
+    with _mic_preview_lock:
+        if os.path.isfile(target):
+            return target
+        sr = 48000
+        spans = [(round(a * sr), round(b * sr), round(offset * sr))
+                 for a, b, offset in sync_sections(clip, 0, clip["duration"])]
+        spans = [(a, b, offset) for a, b, offset in spans if b > a]
+        if not spans:
+            raise RuntimeError("Empty aligned audio")
+        fades = [0] + [min(288, (b - a) // 4, (d - c) // 4)
+                       for (a, b, _), (c, d, _) in zip(spans, spans[1:])] + [0]
+        args = [ffmpeg(), "-nostdin", "-v", "error", "-y"]
+        filters, input_index = [], 0
+        mic_length = round(mic["duration"] * sr)
+        for i, (a, b, offset) in enumerate(spans):
+            start, end = a - fades[i] + offset, b + fades[i + 1] + offset
+            lo, hi = max(0, start), min(mic_length, end)
+            length = end - start
+            if hi <= lo:
+                source = "anullsrc=r=48000:cl=stereo"
+            else:
+                args += ["-ss", f"{lo / sr:.8f}", "-t", f"{(hi - lo) / sr:.8f}", "-i", mic["path"]]
+                source = f"[{input_index}:a:{voice_of(mic['path']) or 0}]aresample=48000,aformat=channel_layouts=stereo,asetpts=N/SR/TB"
+                input_index += 1
+                if lo > start:
+                    source += f",adelay={lo - start}S:all=1"
+                source += ",apad"
+            filters.append(f"{source},atrim=end_sample={length}[p{i}]")
+        combined = "p0"
+        for i, fade in enumerate(fades[1:-1], 1):
+            join = f"acrossfade=ns={2 * fade}:c1=qsin:c2=qsin" if fade else "concat=n=2:v=0:a=1"
+            filters.append(f"[{combined}][p{i}]{join}[mix{i}]")
+            combined = f"mix{i}"
+        tmp = target + ".tmp.m4a"
+        try:
+            proc = run(args + ["-filter_complex", ";".join(filters), "-map", f"[{combined}]",
+                               "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k", "-movflags", "+faststart", tmp])
+            if proc.returncode != 0 or not os.path.isfile(tmp):
+                raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip())
+            os.replace(tmp, target)
+        finally:
+            if os.path.isfile(tmp):
+                os.unlink(tmp)
+    return target
+
+
+def sync_wave_key(clip: dict, mic: dict) -> str:
+    return _key("aligned-wave-1", _file_sig(mic["path"]), clip["duration"],
+                clip["sync"]["offset"], clip.get("sync_points") or [])
+
+
+def sync_wave(clip: dict, mic: dict) -> bytes:
+    if clip.get("sync_points"):
+        sound = load_audio(aligned_preview(clip, mic), 16000, duration=clip["duration"])
+    else:
+        sound = aligned_audio(clip, mic)
+    return cutter.peaks(sound)
 
 
 class ProxyQueue:
@@ -161,7 +272,8 @@ class ProxyQueue:
                     c["audio_offset"] = s["offset"]
                     c["proxy_ready"] = True
                     continue
-                if mic is not None:
+                if mic is not None or (voice_of(c["path"]) or 0) > 0:
+                    # звук микрофона или речь не из первого потока (браузер играет только первый)
                     c["audio_src"] = os.path.join(cache_dir(), "audio_" + _key(*sig, 1) + ".m4a")
                 c["proxy_ready"] = c["audio_src"] is None or os.path.isfile(c["audio_src"])
             else:
@@ -239,7 +351,7 @@ class ProxyQueue:
                     target, tmp = c["video_src"], c["video_src"] + ".tmp.m4a"
                     make_audio_proxy(c, c, 0.0, tmp)
                 elif c.get("direct"):
-                    make_audio_proxy(c, mic, s["offset"], tmp)
+                    make_audio_proxy(c, mic or c, s["offset"] if mic else 0.0, tmp)
                 else:
                     make_proxy(c, mic, s["offset"], tmp, self.cancelled)
                 if os.path.isfile(tmp):
@@ -285,24 +397,26 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
     screen_list = [_clip_dict(v) for v in screens]
     # экран синхронизируется по звуку микрофона так же, как камера
     to_sync = videos + screens
-    sync_cache = os.path.join(cache_dir(), "sync_" + _key(2, *[_file_sig(v.path) for v in to_sync],
-                                                           *[_file_sig(m.path) for m in mics]) + ".json")
+    sync_cache = os.path.join(cache_dir(), "sync_" + _key(3, tuple(_file_sig(v.path) for v in to_sync),
+                                                           tuple(_file_sig(m.path) for m in mics)) + ".json")
     if audio_only:
         syncs = [{"mic": i, "offset": 0.0, "confidence": 1.0, "ok": True} for i in range(len(clips))]
         if screens:
-            res = sync_videos(screens, mics, progress=lambda fr, msg: progress("sync", fr, msg))
-            syncs += [{"mic": r.mic_index, "offset": r.offset, "confidence": r.confidence, "ok": r.ok} for r in res]
+            res = sync_videos(screens, mics, progress=lambda fr, msg: progress("sync", fr, msg), cancelled=cancelled)
+            syncs += [_sync_record(r) for r in res]
     elif os.path.isfile(sync_cache):
         with open(sync_cache, encoding="utf-8") as f:
             syncs = json.load(f)
     else:
-        res = sync_videos(to_sync, mics, progress=lambda fr, msg: progress("sync", fr, msg))
+        res = sync_videos(to_sync, mics, progress=lambda fr, msg: progress("sync", fr, msg), cancelled=cancelled)
         check()
-        syncs = [{"mic": r.mic_index, "offset": r.offset, "confidence": r.confidence, "ok": r.ok} for r in res]
+        syncs = [_sync_record(r) for r in res]
         with open(sync_cache, "w", encoding="utf-8") as f:
             json.dump(syncs, f)
     for c, s in zip(clips + screen_list, syncs):
-        c["sync"] = s
+        c["sync"] = {k: v for k, v in s.items() if k != "points"}
+        if s.get("points"):
+            c["sync_points"] = s["points"]
     for c in screen_list:
         c["kind"] = "screen"
     # мультикамера: видео, снятые одновременно с другими, — это не следующие дубли, а другие ракурсы.
@@ -332,8 +446,10 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
         s = c["sync"]
         if s["ok"]:
             mic = mic_list[s["mic"]]
-            return lambda: load_audio(mic["path"], 16000, s["offset"], c["duration"]), \
-                _file_sig(mic["path"]) + f"@{s['offset']:.3f}"
+            sig = _file_sig(mic["path"]) + f"@{s['offset']:.3f}"
+            if c.get("sync_points"):
+                sig += "@" + _key(s["offset"], c["sync_points"])
+            return lambda: aligned_audio(c, mic), sig
         if c["has_audio"]:
             return lambda: load_audio(c["path"], 16000), "cam"
         return lambda: np.zeros(int(c["duration"] * 16000), dtype=np.float32), "none"
@@ -436,7 +552,8 @@ def mic_span(c: dict) -> tuple[int, float, float] | None:
     s = c.get("sync") or {}
     if not s.get("ok"):
         return None
-    return s["mic"], s["offset"], s["offset"] + c["duration"]
+    edges = [(a + offset, b + offset) for a, b, offset in sync_sections(c, 0, c["duration"])]
+    return (s["mic"], min(a for a, _ in edges), max(b for _, b in edges)) if edges else None
 
 
 def split_angles(clips: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -552,7 +669,9 @@ def add_extra(analysis: dict, files: list[MediaInfo], progress=None) -> list[dic
     added = []
     for f, r in zip(files, res):
         c = _clip_dict(f)
-        c["sync"] = {"mic": r.mic_index, "offset": r.offset, "confidence": r.confidence, "ok": r.ok}
+        c["sync"] = r.mapping()
+        if r.points:
+            c["sync_points"] = r.points
         c["kind"] = "added"
         added.append(c)
     analysis.setdefault("screens", []).extend(added)
@@ -562,7 +681,73 @@ def add_extra(analysis: dict, files: list[MediaInfo], progress=None) -> list[dic
 
 def public_screens(analysis: dict) -> list[dict]:
     return [{"name": s["name"], "duration": s["duration"], "sync": s["sync"], "direct": s["direct"],
+             "syncPoints": s.get("sync_points", []), "streams": source_streams(s),
              "track": s.get("track", 0), "kind": s.get("kind", "screen")} for s in analysis.get("screens") or []]
+
+
+# ---------------- дополнительные звуковые потоки (звук компьютера в записи экрана) ----------------
+def ensure_streams(analysis: dict) -> None:
+    """Громкость потоков и поток с речью у всех исходников; старые проекты дочитываем."""
+    from .media import guess_voice, probe, stream_levels
+
+    for c in analysis["clips"] + analysis["mics"] + (analysis.get("screens") or []):
+        if not c.get("has_audio") or not os.path.isfile(c["path"]):
+            continue
+        if not c.get("audio_channels"):
+            try:
+                c["audio_channels"] = probe(c["path"]).audio_channels
+            except Exception:  # noqa: BLE001
+                continue
+        if len(c["audio_channels"]) < 2:
+            continue
+        if not c.get("stream_levels"):
+            c["stream_levels"] = stream_levels(c["path"], len(c["audio_channels"]))
+            c.setdefault("voice", guess_voice(c["stream_levels"]))
+        set_voice(c["path"], c.get("voice") or 0)
+
+
+def source_streams(c: dict) -> list[int]:
+    """Номера потоков звука компьютера и т. п. (не речь, не тишина)."""
+    return extra_streams(c.get("stream_levels") or [], c.get("voice") or 0)
+
+
+_stream_lock = threading.Lock()
+
+
+def stream_preview(path: str, stream: int) -> str:
+    """Один звуковой поток файла отдельным .m4a для плеера (AAC копируется без пережатия)."""
+    target = os.path.join(cache_dir(), "stream_" + _key(_file_sig(path), stream, 1) + ".m4a")
+    with _stream_lock:
+        if not os.path.isfile(target):
+            tmp = target + ".tmp.m4a"
+            try:
+                for codec in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "160k"]):
+                    p = run([ffmpeg(), "-nostdin", "-v", "error", "-y", "-i", path, "-map", f"0:a:{stream}", "-vn"]
+                            + codec + ["-movflags", "+faststart", tmp])
+                    if p.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+                        os.replace(tmp, target)
+                        break
+                else:
+                    raise RuntimeError(p.stderr.decode("utf-8", "replace")[-300:])
+            finally:
+                if os.path.isfile(tmp):
+                    os.unlink(tmp)
+    return target
+
+
+def stream_waves(analysis: dict) -> dict[str, bytes]:
+    """Волна каждого дополнительного потока: {"c<клип>_<поток>" | "s<дорожка-файл>_<поток>": пики 200/с}."""
+    cache = analysis.setdefault("xpeaks", {})
+    out = {}
+    for prefix, items in (("c", analysis["clips"]), ("s", analysis.get("screens") or [])):
+        for i, c in enumerate(items):
+            for k in source_streams(c):
+                key = f"{prefix}{i}_{k}"
+                sig = _key(_file_sig(c["path"]), k)
+                if (cache.get(key) or (None,))[0] != sig:
+                    cache[key] = (sig, cutter.peaks(load_audio(c["path"], 16000, stream=k)))
+                out[key] = cache[key][1]
+    return out
 
 
 def classify(analysis: dict, settings: dict) -> None:
@@ -612,11 +797,14 @@ def public_analysis(analysis: dict) -> dict:
     return {
         "clips": [{"name": c["name"], "duration": c["duration"], "sync": c["sync"], "ready": c.get("proxy_ready", False),
                    "sepAudio": bool(c.get("audio_src")), "aOff": round(c.get("audio_offset", 0.0), 4),
+                   "syncPoints": c.get("sync_points", []), "waveSync": c.get("wave_sync"), "hasCameraAudio": c["has_audio"],
                    "direct": bool(c.get("direct")), "lightReady": bool(c.get("light_ready")), "halfReady": bool(c.get("half_ready")),
                    "fps": round(c["fps_num"] / c["fps_den"], 3) if c.get("fps_num") and c.get("fps_den") else 25,
-                   "w": c.get("width") or 0, "h": c.get("height") or 0, "audioOnly": bool(c.get("audio_only"))}
+                   "w": c.get("width") or 0, "h": c.get("height") or 0, "audioOnly": bool(c.get("audio_only")),
+                   "streams": source_streams(c), "voice": c.get("voice") or 0}
                   for c in analysis["clips"]],
         "mics": [m["name"] for m in analysis["mics"]],
+        "micDurations": [m["duration"] for m in analysis["mics"]],
         "screens": public_screens(analysis),
         "phrases": [
             {"id": p["id"], "clip": p["clip"], "start": round(p["start"], 3), "end": round(p["end"], 3),

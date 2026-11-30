@@ -4,6 +4,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,6 +80,8 @@ class MediaInfo:
     pix_fmt: str = ""
     profile: str = ""
     audio_channels: list = field(default_factory=list)  # по числу аудиопотоков: каналы в каждом
+    stream_levels: list = field(default_factory=list)   # [[средняя, пиковая громкость, дБ], …] — если потоков ≥ 2
+    voice: int = 0                                      # поток с речью (остальные — звук компьютера и т. п.)
     extra: dict = field(default_factory=dict)
 
     @property
@@ -124,11 +127,81 @@ def probe(path: str) -> MediaInfo:
     info.audio_channels = [int(s.get("channels") or 2) for s in streams if s.get("codec_type") == "audio"]
     info.creation_time = tags.get("creation_time")
     info.timecode = tags.get("timecode")
+    if len(info.audio_channels) > 1:
+        info.stream_levels = stream_levels(path, len(info.audio_channels))
+        info.voice = VOICE.get(_norm(path), guess_voice(info.stream_levels))
+        VOICE[_norm(path)] = info.voice
     return info
 
 
-def load_audio(path: str, sr: int, start: float = 0.0, duration: float | None = None) -> np.ndarray:
-    """Моно float32 с частотой sr. Отрицательный start дополняется тишиной слева."""
+# ---------------- несколько звуковых дорожек в одном файле ----------------
+# OBS и другие программы записи экрана пишут микрофон и звук компьютера отдельными потоками.
+# Речь берётся из одного потока (VOICE[путь]), остальные — дополнительные дорожки монтажа.
+VOICE: dict[str, int] = {}
+SILENT_DB = -60.0
+
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def voice_of(path: str) -> int | None:
+    """Поток с речью для файла с несколькими звуковыми потоками; None — файл обычный."""
+    return VOICE.get(_norm(path))
+
+
+def set_voice(path: str, stream: int) -> None:
+    VOICE[_norm(path)] = int(stream)
+
+
+def stream_levels(path: str, count: int) -> list:
+    """Средняя и пиковая громкость каждого звукового потока (один проход ffmpeg, результат в кеше)."""
+    from .paths import cache_dir
+
+    st = os.stat(path)
+    key = f"{_norm(path)}|{st.st_size}|{int(st.st_mtime)}|{count}"
+    cache = os.path.join(cache_dir(), "stream_levels.json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    if key in known:
+        return known[key]
+    graph = ";".join(f"[0:a:{k}]volumedetect[o{k}]" for k in range(count))
+    args = [ffmpeg(), "-nostdin", "-vn", "-i", path, "-filter_complex", graph]
+    for k in range(count):
+        args += ["-map", f"[o{k}]", "-f", "null", "-"]
+    txt = run(args).stderr.decode("utf-8", "replace")
+    levels = [[-120.0, -120.0] for _ in range(count)]
+    for k, name, val in re.findall(r"Parsed_volumedetect_(\d+)[^\n]*?(mean_volume|max_volume): (-?[\d.]+|-inf)", txt):
+        if int(k) < count:
+            levels[int(k)][0 if name == "mean_volume" else 1] = -120.0 if val == "-inf" else float(val)
+    known[key] = levels
+    try:
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(known, f)
+    except OSError:
+        pass
+    return levels
+
+
+def guess_voice(levels: list) -> int:
+    """Речь — в первом потоке (так у OBS по умолчанию), если только он не пустой: тогда — в самом громком."""
+    if not levels or levels[0][1] > SILENT_DB:
+        return 0
+    return max(range(len(levels)), key=lambda k: levels[k][0])
+
+
+def extra_streams(levels: list, voice: int) -> list[int]:
+    """Потоки кроме речи, в которых что-то есть (пустые OBS-дорожки пропускаем)."""
+    return [k for k, (_mean, peak) in enumerate(levels or []) if k != voice and peak > SILENT_DB]
+
+
+def load_audio(path: str, sr: int, start: float = 0.0, duration: float | None = None,
+               stream: int | None = None) -> np.ndarray:
+    """Моно float32 с частотой sr. Отрицательный start дополняется тишиной слева.
+    stream — номер звукового потока; по умолчанию у файла с несколькими потоками берётся поток с речью."""
     pad = 0
     if start < 0:
         pad = int(round(-start * sr))
@@ -143,6 +216,10 @@ def load_audio(path: str, sr: int, start: float = 0.0, duration: float | None = 
         if duration <= 0:
             return np.zeros(pad, dtype=np.float32)
         args += ["-t", f"{duration:.6f}"]
+    if stream is None:
+        stream = voice_of(path)
+    if stream is not None:
+        args += ["-map", f"0:a:{stream}"]
     args += ["-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"]
     p = run(args)
     if p.returncode != 0:

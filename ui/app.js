@@ -129,6 +129,7 @@ function setLang(l, save) {
   LANG = l === 'en' ? 'en' : 'ru';
   try { localStorage.setItem('lang', LANG); } catch (e) { /* нет хранилища */ }
   applyStaticText();
+  renderTools();
   if (save) api('set_lang', LANG);
   // перерисовать всё, что зависит от языка
   renderSettings($('#settings'), SETTINGS_MAIN, onMainSetting);
@@ -438,9 +439,22 @@ function renderFiles() {
       ]);
     });
     const x = h('button', { class: 'icon-btn x', title: t('remove'), html: ICON.x });
+    // несколько звуковых дорожек в файле (OBS: микрофон и звук компьютера) — какая из них речь
+    let voiceTag = null;
+    if (f.streams > 1) {
+      voiceTag = h('span', { class: 'tag click gray voice-tag', title: t('voice_stream', (f.voice || 0) + 1, f.streams) + '. ' + t('voice_pick_d') }, t('voice_short', (f.voice || 0) + 1, f.streams));
+      voiceTag.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openMenu(voiceTag, t('voice_pick'), Array.from({ length: f.streams }, (_, k) => {
+          const lv = (f.levels || [])[k];
+          return { label: t('stream_n', k + 1), sub: !lv ? '' : lv[1] <= -60 ? t('stream_silent') : t('stream_level', Math.round(lv[0])),
+            on: (f.voice || 0) === k, fn: async () => { f.voice = k; await api('set_voice', f.id, k); renderFiles(); } };
+        }));
+      });
+    }
     const row = h('div', { class: 'db-row', style: `animation-delay:${Math.min(i, 12) * 18}ms` },
       h('div', { class: 'name', title: f.path }, h('span', { html: f.kind === 'audio' ? ICON.mic : f.kind === 'screen' ? ICON.screen : ICON.video, style: 'display:inline-flex' }), h('span', { class: 'ell' }, f.name)),
-      h('div', {}, kindTag),
+      h('div', {}, kindTag, voiceTag),
       h('div', { class: 'info' }, fileInfo(f) + (f.noaudio && f.kind === 'video' ? ' · ' + t('no_audio') : '')),
       h('div', { class: 'dur' }, clock(f.duration)),
       h('div', {}, x));
@@ -487,11 +501,13 @@ document.querySelectorAll('[data-action="pick"]').forEach((b) => b.addEventListe
 
 // перетаскивание: пути файлов получает Python, здесь только подсветка
 let dragDepth = 0;
+const isProjectFile = (file) => /\.yaitserez$/i.test(file.name);
 window.addEventListener('dragenter', (e) => {
   e.preventDefault();
   if (S.view === 'progress') return;
   dragDepth++;
-  $('#dragOverlay [data-i]').textContent = t(S.view === 'result' ? 'drop_track' : 'drop_release');
+  const project = Array.from(e.dataTransfer?.files || []).some(isProjectFile);
+  $('#dragOverlay [data-i]').textContent = t(project ? 'open_proj' : (S.view === 'result' ? 'drop_track' : 'drop_release'));
   $('#dragOverlay').classList.add('on');
 }, true);
 window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('#dragOverlay').classList.remove('on'); }, true);
@@ -500,8 +516,16 @@ window.addEventListener('drop', async (e) => {
   e.preventDefault(); dragDepth = 0; $('#dragOverlay').classList.remove('on');
   const files = e.dataTransfer && e.dataTransfer.files;
   if (!files || !files.length) return;
+  const project = Array.from(files).some(isProjectFile);
+  if (project && files.length !== 1) { toast(t('drop_one_project'), { error: true }); return; }
   // WebView2 отдаёт настоящие пути файлов только через это сообщение (как в VoiceType)
   try { window.chrome.webview.postMessageWithAdditionalObjects('FilesDropped', files); } catch (err) { /* обычный браузер */ }
+  if (project) {
+    const path = await api('dropped_project');
+    if (path) await openProject(path);
+    else toast(t('drop_project_failed'), { error: true });
+    return;
+  }
   if (S.view === 'result' && S.analysis) {
     const fake = { getBoundingClientRect: () => ({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }) };
     openMenu(fake, t('drop_ask'), [
@@ -604,7 +628,7 @@ function phrasesIn(clip, a, b) {
 function scrFor(it) {
   const sc = S.analysis.screens || [], c = S.analysis.clips[it.clip];
   if (!sc.length || !c.sync.ok) return undefined;
-  const mic = it.in + c.sync.offset, dur = it.out - it.in, best = {};
+  const mic = it.in + syncOffset(c, it.in), dur = it.out - it.in, best = {};
   sc.forEach((s, si) => {
     if (!s.sync.ok || s.sync.mic !== c.sync.mic) return;
     const sIn = mic - s.sync.offset, cover = Math.min(sIn + dur, s.duration) - Math.max(sIn, 0);
@@ -617,7 +641,7 @@ function scrFor(it) {
 function itemsFrom(edl) {
   let tt = 0;
   return edl.map((p, k) => {
-    const it = { clip: p.clip, in: p.in, out: p.out, t: +tt.toFixed(4), kind: 'main', k, phrases: phrasesIn(p.clip, p.in, p.out), lab: p.lab, z: p.z };
+    const it = { clip: p.clip, in: p.in, out: p.out, t: +tt.toFixed(4), kind: 'main', k, phrases: phrasesIn(p.clip, p.in, p.out), lab: p.lab, z: p.z, audio: p.audio, vol: p.vol, lvl: p.lvl };
     it.scr = scrFor(it);
     tt += p.out - p.in;
     return it;
@@ -625,6 +649,7 @@ function itemsFrom(edl) {
 }
 function renderEDL(full) {
   S.items = itemsFrom(S.edl);
+  S.audioItems = Edit.audioLayout(S.items, audioHandles);
   const last = S.items[S.items.length - 1];
   S.dur = last ? last.t + (last.out - last.in) : 0;
   if (S.manual) {
@@ -671,6 +696,10 @@ function opResult(edl, op) {
     case 'trimIn': return Edit.trimIn(edl, op.k, op.value);
     case 'trimOut': return Edit.trimOut(edl, op.k, op.value);
     case 'roll': return Edit.roll(edl, op.k, op.d);
+    case 'audioRoll':
+    case 'videoRoll':
+    case 'audioFade':
+    case 'audioFadeLength': return editSoundCut(edl, op);
     case 'slip': return Edit.slip(edl, op.k, op.d);
     case 'slide': return Edit.slide(edl, op.k, op.d);
     case 'delete': return Edit.rippleDelete(edl, op.ks);
@@ -687,9 +716,71 @@ function commit(newEdl, keepSel) {
   if (!keepSel) { S.sel = new Set(); S.selCut = null; }
   renderEDL(false);
 }
-const runOp = (op) => commit(opResult(S.edl, op));
+const runOp = (op) => commit(opResult(S.edl, op), ['audioRoll', 'videoRoll', 'audioFade', 'audioFadeLength'].includes(op.type));
+
+const editFrame = () => 1 / (S.analysis?.clips.find((c) => !c.audioOnly)?.fps || 25);
+function audioHandles(index, at) {
+  const c = S.analysis.clips[index];
+  if (!c.sync.ok) return c.hasCameraAudio !== false ? { before: Math.max(0, at), after: Math.max(0, c.duration - at) } : { before: 0, after: 0 };
+  const points = c.syncPoints || [];
+  const offset = syncOffset(c, at);
+  const micAt = at + offset;
+  const previous = points.findLast((p) => p.start <= at);
+  const next = points.find((p) => p.start > at);
+  const duration = S.analysis.micDurations?.[c.sync.mic] ?? Infinity;
+  if (micAt < 0 || micAt > duration) return { before: 0, after: 0 };
+  return { before: Math.max(0, Math.min(at - (previous?.start ?? 0), micAt)),
+           after: Math.max(0, Math.min((next?.start ?? c.duration) - at, duration - micAt)) };
+}
+function editSoundCut(edl, op) {
+  const i = op.k + 1, right = edl[i];
+  if (!right) return edl;
+  const edge = { ...(right.audio || {}) };
+  const frame = editFrame(), round = (n) => +n.toFixed(5);
+  let result = edl;
+  if (op.type === 'audioRoll') {
+    edge.shift = round((S.audioItems[i].t - S.items[i].t) + op.d);
+  } else if (op.type === 'videoRoll') {
+    result = Edit.roll(edl, op.k, op.d);
+    edge.shift = round((edge.shift || 0) - (result[op.k].out - edl[op.k].out));
+  } else if (op.type === 'audioFade') {
+    edge.before = edge.after = frame;
+  } else {
+    edge[op.side] = round(Math.max(0, (op.initial ?? edge[op.side] ?? 0) + op.d));
+  }
+  const updated = result.map((p, k) => k === i ? { ...p, audio: edge } : p);
+  const video = itemsFrom(updated), audio = Edit.audioLayout(video, audioHandles);
+  const left = audio[i - 1], next = audio[i];
+  const leftHandle = audioHandles(left.clip, left.out), rightHandle = audioHandles(next.clip, next.in);
+  const before = Math.min(leftHandle.before, rightHandle.before, (next.t - left.t) / 2);
+  const after = Math.min(leftHandle.after, rightHandle.after, (next.out - next.in) / 2);
+  if (op.type === 'audioFade' && (before < frame - 0.0005 || after < frame - 0.0005)) {
+    const framesBefore = Math.max(0, Math.floor((before + 1e-5) / frame));
+    const framesAfter = Math.max(0, Math.floor((after + 1e-5) / frame));
+    if (framesBefore >= 2) { edge.before = 2 * frame; edge.after = 0; }
+    else if (framesAfter >= 2) { edge.before = 0; edge.after = 2 * frame; }
+    else return edl;
+  }
+  if (op.type === 'audioFadeLength') {
+    const max = op.side === 'before' ? before : after;
+    edge[op.side] = round(Math.min(edge[op.side], Math.floor((max + 1e-5) / frame) * frame));
+  }
+  if (op.type === 'audioRoll') edge.shift = round(next.t - video[i].t);
+  if (!(edge.shift || edge.before || edge.after)) delete updated[i].audio;
+  return updated;
+}
+
+function applyAudioFade() {
+  const k = S.selCut;
+  if (k == null || !S.edl[k + 1]) { toast(t('audio_pick_cut')); return; }
+  if (S.audioItems[k + 1]?.fade) return;
+  const updated = editSoundCut(S.edl, { type: 'audioFade', k });
+  if (updated === S.edl) { toast(t('audio_no_handles')); return; }
+  S.cutLane = 'audio';
+  commit(updated, true);
+}
 function restoreState(st) {
-  S.overrides = st.overrides; S.wordOverrides = st.wordOverrides; S.sel = new Set();
+  S.overrides = st.overrides; S.wordOverrides = st.wordOverrides; S.sel = new Set(); S.selCut = null;
   let settingsChanged = false;
   if (st.live && JSON.stringify(st.live) !== JSON.stringify(liveSettings())) {
     Object.assign(S.settings, st.live);
@@ -775,6 +866,14 @@ function toggleSnap() {
   if (b) b.classList.toggle('on', snapping());
   toast(snapping() ? t('snap_on') : t('snap_off'), { ms: 900 });
 }
+function toggleLinkedSelection() {
+  S.linkedSelection = S.linkedSelection === false;
+  S.sel = new Set();
+  S.selCut = null;
+  S.clipLane = null;
+  renderTools();
+  TL.redraw();
+}
 function setTool(tool) {
   S.tool = tool;
   document.querySelectorAll('.tool[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === tool));
@@ -795,6 +894,13 @@ function renderTools() {
   const mg = h('button', { class: 'tool magnet' + (snapping() ? ' on' : ''), id: 'snapBtn', title: t('t_snap') + ` (${Keys.label('snap')})`,
     html: `<svg viewBox="0 0 16 16" width="16" height="16">${MAGNET}</svg>` });
   mg.addEventListener('click', toggleSnap);
+  const linkLabel = t('k_linked_selection'), linkKey = Keys.label('linked_selection');
+  const link = h('button', { class: 'tool' + (S.linkedSelection === false ? '' : ' on'),
+    title: linkLabel + (linkKey ? ` (${linkKey})` : ''),
+    'aria-label': linkLabel, 'aria-pressed': String(S.linkedSelection !== false),
+    html: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M6 5 7.8 3.2a3 3 0 0 1 4.2 4.2l-2 2M10 11l-1.8 1.8A3 3 0 0 1 4 8.6l2-2M6.6 9.4l2.8-2.8"/></svg>' });
+  link.addEventListener('click', toggleLinkedSelection);
+  box.append(link);
   box.append(mg, h('div', { class: 'tool-sep' }));
   const u = h('button', { class: 'tool', id: 'undoBtn', title: t('k_undo') + ` (${Keys.label('undo')})`, html: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M5.5 4L2.5 7l3 3M3 7h6.5a4 4 0 010 8H7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>' });
   const r = h('button', { class: 'tool', id: 'redoBtn', title: t('k_redo') + ` (${Keys.label('redo')})`, html: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M10.5 4l3 3-3 3M13 7H6.5a4 4 0 000 8H9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>' });
@@ -846,8 +952,9 @@ function labelMenuItems(ks) {
   items.push({ label: t('lab_none'), sub: Keys.label('label_clear'), fn: () => { S.sel = new Set(ks); setLabel(null); } });
   return items;
 }
-function selectClip(i, additive) {
+function selectClip(i, additive, lane = null) {
   S.selCut = null;
+  S.clipLane = lane;
   setTimeout(() => window.ZoomPanel && ZoomPanel.refresh(), 0);
   if (i < 0) { S.sel = new Set(); TL.redraw(); return; }
   if (additive) { if (S.sel.has(i)) S.sel.delete(i); else S.sel.add(i); } else S.sel = new Set([i]);
@@ -855,19 +962,38 @@ function selectClip(i, additive) {
 }
 function selectSet(ks, additive) {
   S.selCut = null;
+  S.clipLane = null;
   const set = additive ? new Set(S.sel) : new Set();
   for (const k of ks) set.add(k);
   S.sel = set;
   TL.redraw();
 }
 function selectRange(i, dir, additive) {
-  const set = additive ? new Set(S.sel) : new Set();
-  if (dir > 0) for (let k = i; k < S.items.length; k++) set.add(k); else for (let k = 0; k <= i; k++) set.add(k);
-  S.sel = set;
-  TL.redraw();
+  if (cutOpen) closeCutCard();
+  const ks = [];
+  const from = dir > 0 ? i : 0, end = dir > 0 ? S.items.length : i + 1;
+  for (let k = from; k < end; k++) ks.push(k);
+  selectSet(ks, additive);
+}
+let levelToken = null, levelRaf = 0;
+function deleteKey(key) {   // удалить ключевой кадр громкости; последний — линия остаётся на его уровне
+  const p = S.edl[key.k], keys = p?.lvl?.[key.lane];
+  if (!Array.isArray(keys) || !keys[key.j]) return;
+  const rest = keys.filter((_, j) => j !== key.j);
+  S.selKey = null;
+  commit(Edit.setLevel(S.edl, key.k, key.lane, rest.length ? rest : keys[key.j][1]), true);
 }
 function deleteSelected() {
-  if (!S.sel.size && S.selCut != null) { removeCut(S.selCut); return; }
+  if (S.selKey) { deleteKey(S.selKey); return; }
+  if (!S.sel.size && S.selCut != null && S.cutLane === 'audio') {
+    const i = S.selCut + 1, edge = S.edl[i]?.audio;
+    if (edge?.before || edge?.after) {
+      commit(Edit.setAttr(S.edl, [i], 'audio', edge.shift ? { shift: edge.shift } : null), true);
+    }
+    return;
+  }
+  if (!S.sel.size && S.selCut != null) { if (!S.cutLane) removeCut(S.selCut); return; }
+  if (S.clipLane) return;
   if (!S.sel.size) { toast(t('nothing_selected'), { ms: 1200 }); return; }
   runOp({ type: 'delete', ks: [...S.sel] });
 }
@@ -1108,6 +1234,7 @@ function tracksAdded(res) {
   $('#dragOverlay').classList.remove('on');
   if (!res || !res.added || !res.added.length) return;
   S.analysis.screens = res.screens;
+  loadStreamWaves(false);
   if (res.plan) { S.plan = res.plan; renderResult(false); }
   const ok = res.added.filter((a) => a.ok), bad = res.added.filter((a) => !a.ok);
   if (ok.length) {
@@ -1406,7 +1533,7 @@ $('#exportMore').addEventListener('click', (e) => {
 });
 async function exportXml() {
   // всегда ровно то, что на таймлайне — с ручной нарезкой, метками и зумами
-  const edl = S.items.map((it) => ({ clip: it.clip, in: it.in, out: it.out, phrases: it.phrases, lab: it.lab || null, z: it.z || null }));
+  const edl = S.items.map((it) => ({ clip: it.clip, in: it.in, out: it.out, phrases: it.phrases, lab: it.lab || null, z: it.z || null, audio: it.audio || null, vol: it.vol || null, lvl: it.lvl || null }));
   const path = await api('export', edl);
   if (path) toast(t('saved'), { action: { label: t('show_folder'), fn: () => api('reveal', path) }, ms: 7000 });
 }
@@ -1475,10 +1602,42 @@ async function setQuality(q) {
    Две «деки» (видео + звук микрофона), пока одна играет, вторая готовит следующий клип.
    Видео, которое браузер умеет сам, идёт прямо из исходника без звука, а звук микрофона —
    отдельной лёгкой дорожкой, синхронизированной с видео. */
+function syncOffset(clip, time) {
+  let offset = clip.sync.offset;
+  for (const point of clip.syncPoints || []) {
+    if (point.start > time) break;
+    offset = point.offset;
+  }
+  return offset;
+}
+
+const alignedAudioUrl = (index, clip) => `/aligned/${index}?v=${clip.waveSync || ''}`;
+function screenAt(screens, clip, time, track, stream = null) {
+  if (!clip?.sync?.ok) return null;
+  const mic = time + syncOffset(clip, time);
+  for (let i = 0; i < screens.length; i++) {
+    const s = screens[i];
+    // stream — ищем не картинку, а звуковой поток (звук компьютера): браузеру не нужно уметь играть само видео
+    if (stream == null ? !s.direct : !(s.streams || []).includes(stream)) continue;
+    if ((s.track || 0) !== track || !s.sync.ok || s.sync.mic !== clip.sync.mic) continue;
+    const points = s.syncPoints || [];
+    let start = 0, offset = s.sync.offset;
+    for (let j = 0; j <= points.length; j++) {
+      const end = points[j]?.start ?? s.duration, at = mic - offset;
+      if (at >= start && at < end) return [i, at];
+      if (j < points.length) { start = end; offset = points[j].offset; }
+    }
+  }
+  return null;
+}
+
 const Player = (() => {
   const decks = [{ v: $('#vidA'), a: $('#audA') }, { v: $('#vidB'), a: $('#audB') }];
+  const sound = [0, 1].map(() => ({ el: new Audio(), index: -1, seek: null }));
+  let editedSound = false, soundContext = null;
   let active = 0, items = [], idx = 0, playing = false, total = 0, mode = 'plan', srcRange = null, pending = 0;
   let waitingFor = null, waitArgs = null, lastGlobal = 0, lastHl = null;
+  let loadingDeck = 0;
   let scrubbing = false, lastScrubSeek = 0, volume = 1, muted = false, queue = [];
   let scrubWant = null;
   let peeking = false, shuttleDir = 0, shuttleRate = 1, revTimer = null;
@@ -1487,47 +1646,223 @@ const Player = (() => {
   const sep = (d) => d.v.dataset.sep === '1';
   const light = () => S.settings.preview_quality === 'light';
   const half = () => S.settings.preview_quality === 'half';
-  const aOff = (d) => +(d.v.dataset.aoff || 0);   // время в записи микрофона = время видео + смещение
-  const aTime = (d, tt) => Math.max(0, tt + aOff(d));
+  const aTime = (d, tt) => {
+    return tt + +(d.v.dataset.aoff || 0);
+  };
+  const hasAudioAt = (d, time) => time >= 0 && (!Number.isFinite(d.a.duration) || time < d.a.duration);
+  const useSoundEdit = () => editedSound && mode === 'plan' && !peeking;
 
+  function startSoundEdit() {
+    if (!useSoundEdit() || !window.AudioContext) return;
+    if (!soundContext) {
+      soundContext = new AudioContext();
+      for (const d of sound) {
+        d.gain = soundContext.createGain();
+        d.gain.gain.value = 0;
+        soundContext.createMediaElementSource(d.el).connect(d.gain).connect(soundContext.destination);
+        d.el.volume = 1;
+      }
+    }
+    if (soundContext.state !== 'running') soundContext.resume().catch(() => {});
+  }
+
+  function stopSoundEdit(clear = false) {
+    for (const d of sound) {
+      d.el.pause();
+      if (clear) {
+        d.index = -1; d.seek = null;
+        d.el.removeAttribute('src');
+        d.el.load();
+      }
+    }
+  }
+
+  function updateSoundEdit(tt, run, speed = 1) {
+    const audio = S.audioItems;
+    if (!useSoundEdit() || !audio?.length) { stopSoundEdit(); return; }
+    let lo = 0, hi = audio.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (audio[mid].t <= tt) lo = mid + 1; else hi = mid;
+    }
+    const k = Math.max(0, lo - 1);
+    const next = audio[k + 1];
+    const overlap = next?.fade && tt >= next.fade.start ? k + 1 : audio[k].fade && tt < audio[k].fade.end ? k : -1;
+    const incoming = overlap < 0 ? null : audio[overlap].fade;
+    const fraction = incoming ? Math.min(1, Math.max(0, (tt - incoming.start) / (incoming.end - incoming.start))) : 0;
+    const tracks = incoming ? [[overlap - 1, Math.cos(fraction * Math.PI / 2), true], [overlap, Math.sin(fraction * Math.PI / 2), true]]
+      : [[k, 1, true], [k + 1, 0, false]];
+    const used = new Set();
+    for (const [i, gain, live] of tracks) {
+      const piece = audio[i];
+      if (!piece) continue;
+      const c = S.analysis.clips[piece.clip], d = sound[i % 2], media = d.el;
+      if (!c.sync.ok && c.hasCameraAudio === false) continue;
+      used.add(d);
+      const time = (live ? tt : piece.fade?.start ?? piece.t) - piece.origin;
+      const repaired = !!c.syncPoints?.length;
+      const at = time + (c.sync.ok && !repaired ? c.sync.offset : 0);
+      const url = repaired ? alignedAudioUrl(piece.clip, c)
+        : c.sync.ok ? `/syncmic/${c.sync.mic}` : `/clipaudio/${piece.clip}`;
+      if (d.index !== i || media.getAttribute('src') !== url) {
+        media.pause();
+        if (media.getAttribute('src') !== url) media.src = url;
+        d.index = i; d.seek = at; d.driftAt = null;
+      }
+      const level = muted ? 0 : volume * gain * gainOf(piece, 'voice', time);
+      if (d.gain) {
+        if (d.level !== level) {
+          d.gain.gain.setTargetAtTime(level, soundContext.currentTime, 0.004);
+          d.level = level;
+        }
+      } else media.volume = Math.min(1, level);
+      if (!run || !live || at < 0 || (Number.isFinite(media.duration) && at >= media.duration)) {
+        media.pause();
+      }
+      if (media.readyState < 1 || at < 0 || at >= media.duration) continue;
+      const error = at - media.currentTime;
+      const now = performance.now(), held = !run || !live || media.paused;
+      if (!held && Math.abs(error) > 0.25) d.driftAt ??= now;
+      else d.driftAt = null;
+      if (!media.seeking && (d.seek != null || (held && Math.abs(error) > 0.02) ||
+          (d.driftAt != null && now - d.driftAt > 250))) {
+        media.currentTime = at;
+        d.seek = null;
+        d.driftAt = null;
+      }
+      if (run && live && media.paused) media.play().catch(() => {});
+      media.playbackRate = Math.max(0.25, Math.min(8, speed + (Math.abs(error) > 0.015 ? Math.max(-0.06, Math.min(0.06, error)) : 0)));
+    }
+    for (const d of sound) if (!used.has(d)) d.el.pause();
+  }
+
+  /* Громкость клипа (vol на куске, дБ). Выше 0 дБ элемент <video>/<audio> не умеет — звук идёт через
+     Web Audio (усилитель на каждый элемент), он создаётся при первом запуске воспроизведения. */
+  let graph = null, appliedGain = 1;
+  const lanes = new Map();   // дорожка (x1, s0.1…) → { el, gain, seek }
+  function routeThrough(el) {
+    const g = graph.createGain();
+    graph.createMediaElementSource(el).connect(g).connect(graph.destination);
+    el.volume = 1;
+    return g;
+  }
+  function ensureGraph() {
+    if (MOCKED || !window.AudioContext) return;
+    if (!graph) {
+      try {
+        graph = new AudioContext();
+        for (const d of decks) { d.vGain = routeThrough(d.v); d.aGain = routeThrough(d.a); }
+        for (const L of lanes.values()) L.gain = routeThrough(L.el);
+      } catch (e) { graph = null; return; }
+      applyVolume();
+    }
+    if (graph.state !== 'running') graph.resume().catch(() => {});
+  }
+  function setLevel(el, node, level) {
+    if (node) {
+      if (node.level !== level) { node.gain.setTargetAtTime(level, graph.currentTime, 0.008); node.level = level; }
+    } else el.volume = Math.max(0, Math.min(1, level));
+  }
   function applyVolume() {
+    appliedGain = mode === 'plan' && !peeking ? gainOf(items[idx], 'voice', cur().v.currentTime) : 1;
+    const level = volume * appliedGain;
     for (const d of decks) {
-      d.a.volume = muted ? 0 : volume;
-      d.v.volume = muted ? 0 : volume;
-      d.v.muted = sep(d) || muted;
+      const off = muted || useSoundEdit();
+      setLevel(d.a, d.aGain, off ? 0 : level);
+      setLevel(d.v, d.vGain, off || (d.vGain && sep(d)) ? 0 : level);
+      d.v.muted = sep(d) || muted || useSoundEdit();
       d.a.preservesPitch = true;
     }
   }
-  function load(d, clip) {
-    return new Promise((res) => {
-      const c = S.analysis.clips[clip];
-      const useHalf = half() && c.halfReady && !c.audioOnly;    // 1/2: копия в половину разрешения
-      const useLight = !useHalf && light() && c.direct && c.lightReady;   // 1/4: лёгкая копия; звук уже внутри файла
-      const key = String(clip) + (useHalf ? 'H' : useLight ? 'L' : '');
-      if (d.v.dataset.key === key && d.v.readyState >= 1) return res(true);
-      d.v.dataset.clip = String(clip);
-      d.v.dataset.key = key;
-      d.v.dataset.sep = c.sepAudio && !useLight && !useHalf ? '1' : '0';
-      d.v.dataset.aoff = String(c.aOff || 0);
-      d.v.src = MOCKED ? '' : (useHalf ? `/half/${clip}` : useLight ? `/light/${clip}` : `/media/${clip}`);
-      if (d.v.dataset.sep === '1' && !MOCKED) d.a.src = `/audio/${clip}`; else { d.a.pause(); d.a.removeAttribute('src'); }
-      applyVolume();
-      const done = (ok) => { d.v.removeEventListener('loadedmetadata', okH); d.v.removeEventListener('error', errH); res(ok); };
-      const okH = () => done(true), errH = () => done(false);
-      d.v.addEventListener('loadedmetadata', okH);
-      d.v.addEventListener('error', errH);
-      if (MOCKED) setTimeout(okH, 10);
+  /* Дополнительные звуковые дорожки (звук компьютера из записи экрана): каждая — свой <audio>,
+     идёт за картинкой по времени, громкость — своя у каждого куска. */
+  function stopLanes() { for (const L of lanes.values()) L.el.pause(); }
+  function updateLanes(d, run) {
+    const an = S.analysis, it = items[idx];
+    if (!an || !it || MOCKED) return;
+    const used = new Set(), tt = d.v.currentTime;
+    for (const row of extraLanes()) {
+      let url = null, at = 0;
+      if (row.track == null) {
+        if ((an.clips[it.clip].streams || []).includes(row.stream)) { url = `/stream/c${it.clip}_${row.stream}`; at = tt; }
+      } else {
+        const ent = screenAt(an.screens || [], an.clips[it.clip], tt, row.track, row.stream);
+        if (ent) { url = `/stream/s${ent[0]}_${row.stream}`; at = ent[1]; }
+      }
+      if (!url) continue;
+      let L = lanes.get(row.lane);
+      if (!L) {
+        L = { el: new Audio(), seek: null };
+        L.el.preload = 'auto';
+        L.el.preservesPitch = true;
+        if (graph) L.gain = routeThrough(L.el);
+        lanes.set(row.lane, L);
+      }
+      used.add(L);
+      const m = L.el;
+      if (m.getAttribute('src') !== url) { m.src = url; L.seek = at; }
+      setLevel(m, L.gain, muted ? 0 : volume * gainOf(it, row.lane, tt));
+      if (m.readyState < 1) continue;
+      if (at < 0 || at >= m.duration) { m.pause(); continue; }
+      const err = at - m.currentTime;
+      if (!run) {
+        if (!m.paused) m.pause();
+        if (!m.seeking && (L.seek != null || Math.abs(err) > 0.05)) { m.currentTime = at; L.seek = null; }
+        continue;
+      }
+      if (!m.seeking && (L.seek != null || Math.abs(err) > 0.25)) { m.currentTime = at; L.seek = null; }
+      if (m.paused) m.play().catch(() => {});
+      const rate = (d.v.playbackRate || 1) + (Math.abs(err) > 0.02 ? Math.max(-0.06, Math.min(0.06, err)) : 0);
+      if (Math.abs(m.playbackRate - rate) > 0.002) m.playbackRate = Math.max(0.25, Math.min(8, rate));
+    }
+    for (const L of lanes.values()) if (!used.has(L)) L.el.pause();
+  }
+  function waitMetadata(media) {
+    if (MOCKED || media.readyState >= 1) return Promise.resolve(true);
+    if (media.error) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const done = (ok) => {
+        media.removeEventListener('loadedmetadata', loaded);
+        media.removeEventListener('error', failed);
+        resolve(ok);
+      };
+      const loaded = () => done(true), failed = () => done(false);
+      media.addEventListener('loadedmetadata', loaded);
+      media.addEventListener('error', failed);
     });
   }
+  function load(d, clip) {
+    const c = S.analysis.clips[clip];
+    const useHalf = half() && c.halfReady && !c.audioOnly;    // 1/2: копия в половину разрешения
+    const useLight = !useHalf && light() && c.direct && c.lightReady;   // 1/4: лёгкая копия; звук уже внутри файла
+    const key = String(clip) + (useHalf ? 'H' : useLight ? 'L' : '');
+    if (d.v.dataset.key === key && d.v.readyState >= 1 && (!sep(d) || d.a.readyState >= 1)) return Promise.resolve(true);
+    d.v.dataset.clip = String(clip);
+    d.v.dataset.key = key;
+    const repaired = !!c.syncPoints?.length;
+    d.v.dataset.sep = repaired || (c.sepAudio && !useLight && !useHalf) ? '1' : '0';
+    d.v.dataset.aoff = String(repaired ? 0 : c.aOff || 0);
+    d.v.src = MOCKED ? '' : (useHalf ? `/half/${clip}` : useLight ? `/light/${clip}` : `/media/${clip}`);
+    if (sep(d) && !MOCKED) d.a.src = repaired ? alignedAudioUrl(clip, c) : `/audio/${clip}`;
+    else { d.a.pause(); d.a.removeAttribute('src'); }
+    applyVolume();
+    const media = sep(d) && !useSoundEdit() ? [d.v, d.a] : [d.v];
+    return Promise.all(media.map(waitMetadata)).then((ready) => ready.every(Boolean));
+  }
   function setTime(d, tt) {
+    d.audioDriftAt = null;
     d.v.currentTime = tt;
-    if (sep(d)) d.a.currentTime = aTime(d, tt);
+    if (sep(d)) d.a.currentTime = Math.max(0, aTime(d, tt));
   }
   function playDeck(d) {
+    ensureGraph();
+    applyVolume();
+    startSoundEdit();
     d.v.play().catch(() => {});
-    if (sep(d)) {
+    if (sep(d) && !useSoundEdit()) {
       // звук заранее выставлен на нужное место — не дёргаем его лишней перемоткой
       const want = aTime(d, d.v.currentTime);
+      if (!hasAudioAt(d, want)) { d.a.pause(); return; }
       if (Math.abs(d.a.currentTime - want) > 0.04) d.a.currentTime = want;
       d.a.play().catch(() => {});
     }
@@ -1542,35 +1877,42 @@ const Player = (() => {
     if (MOCKED) return Promise.resolve();
     return new Promise((res) => {
       let n = 0;
-      const ok = () => (!d.v.seeking && d.v.readyState >= 2);
-      const chk = () => { if (ok() || ++n > 20) res(); else setTimeout(chk, 8); };   // не дольше 160 мс
+      const ok = () => !d.v.seeking && d.v.readyState >= 2 &&
+        (!sep(d) || useSoundEdit() || (!d.a.seeking && d.a.readyState >= 2));
+      const chk = () => { if (ok() || ++n > 50) res(); else setTimeout(chk, 16); };
       chk();
     });
   }
   async function goto(clip, tt, play) {
     const my = ++pending;
+    clearTimeout(advTimer); advTimer = null;
+    loadingDeck = 0;
     prep = null;
     if (!S.ready[clip]) { pauseDeck(cur()); wait(clip, true); waitArgs = [clip, tt, play]; return; }
     wait(null, false);
     let d = cur();
     if (d.v.dataset.clip !== String(clip)) {
       d = other();
+      loadingDeck = my;
       // видео грузится дольше обычного — показываем это, а не чёрный экран
       const slow = setTimeout(() => { if (my === pending) { $('#playerWait').classList.add('on'); $('#playerWaitText').textContent = t('video_loading'); } }, 300);
-      await load(d, clip);
+      const ok = await load(d, clip);
       clearTimeout(slow);
       if (my === pending && !waitingFor) $('#playerWait').classList.remove('on');
       if (my !== pending) return;
+      if (!ok) { loadingDeck = 0; setPlaying(false); pauseDeck(cur()); return; }
       setTime(d, tt);
       await frameReady(d);
       if (my !== pending) return;
       pauseDeck(cur());
       active = 1 - active;
       decks.forEach((x, i) => x.v.classList.toggle('active', i === active));
+      loadingDeck = 0;
     } else {
       setTime(d, tt);
     }
     if (play) playDeck(d);
+    if (mode === 'plan' && !peeking && !scrubbing) prepareNext();
   }
   /* Двойная буферизация: пока играет текущий кусок, вторая дека заранее встаёт на начало следующей
      склейки (видео и звук) и ждёт. На склейке деки меняются местами мгновенно — без ожидания перемотки. */
@@ -1580,6 +1922,7 @@ const Player = (() => {
     return a && b && a.clip === b.clip && Math.abs(b.in - a.out) < 0.05;
   };
   function prepareNext() {
+    if (loadingDeck) return;
     let k = idx + 1;
     while (k < items.length && contiguous(k)) k++;
     if (k >= items.length) { prep = null; return; }
@@ -1592,13 +1935,11 @@ const Player = (() => {
     load(d, nx.clip).then((ok) => {
       if (prep !== my || !ok || d === cur()) return;
       pauseDeck(d);
-      const done = () => { frameReady(d).then(() => { if (prep === my) my.ready = true; }); };
-      if (Math.abs(d.v.currentTime - nx.in) < 0.02 && !d.v.seeking) { done(); return; }
-      d.v.addEventListener('seeked', done, { once: true });
-      setTime(d, nx.in);
+      if (Math.abs(d.v.currentTime - nx.in) >= 0.02 ||
+          (sep(d) && Math.abs(d.a.currentTime - aTime(d, nx.in)) >= 0.02)) setTime(d, nx.in);
+      frameReady(d).then(() => { if (prep === my) my.ready = true; });
     });
   }
-  const preloadNext = prepareNext;
   function swapToPrepared() {
     const old = cur();
     active = 1 - active;
@@ -1615,6 +1956,7 @@ const Player = (() => {
   }
   function setPlaying(p) {
     playing = p;
+    if (!p) { stopSoundEdit(); stopLanes(); clearTimeout(advTimer); advTimer = null; }
     $('#player').classList.toggle('playing', p);
     $('#playBtn').innerHTML = p ? ICON.pause : ICON.play;
   }
@@ -1656,21 +1998,35 @@ const Player = (() => {
   // звук микрофона держим вплотную к видео: мелкое расхождение выправляем скоростью (без щелчков),
   // перематываем только при большом
   function syncAudio(d) {
-    if (!sep(d) || d.v.paused) return;
-    if (d.a.paused && !d.v.seeking && d.v.readyState >= 3) d.a.play().catch(() => {});
-    if (d.a.seeking) return;
-    const diff = d.a.currentTime - aTime(d, d.v.currentTime);
-    if (Math.abs(diff) > 0.25) { d.a.currentTime = aTime(d, d.v.currentTime); d.a.playbackRate = 1; return; }
-    const rate = Math.abs(diff) < 0.03 ? 1 : 1 - Math.max(-0.02, Math.min(0.02, diff * 0.5));
+    if (useSoundEdit() || !sep(d) || d.v.paused) return;
+    if (d.v.seeking || d.v.readyState < 2) { d.a.pause(); return; }
+    const want = aTime(d, d.v.currentTime);
+    if (!hasAudioAt(d, want)) { d.a.pause(); return; }
+    if (d.a.seeking || d.a.readyState < 2) return;
+    const diff = d.a.currentTime - want;
+    const now = performance.now();
+    if (Math.abs(diff) > 0.35) {
+      d.audioDriftAt ??= now;
+      if (d.a.paused || now - d.audioDriftAt > 300) {
+        d.a.currentTime = want;
+        d.a.playbackRate = d.v.playbackRate;
+        d.audioDriftAt = null;
+      }
+    } else d.audioDriftAt = null;
+    if (d.a.paused && d.v.readyState >= 3) d.a.play().catch(() => {});
+    const rate = d.v.playbackRate - (Math.abs(diff) < 0.03 ? 0 : Math.max(-0.075, Math.min(0.075, diff * 0.5)));
     if (Math.abs(d.a.playbackRate - rate) > 0.002) d.a.playbackRate = rate;
   }
 
   function tick() {
     requestAnimationFrame(tick);
-    if (!items.length || S.view !== 'result') return;
+    if (!items.length || S.view !== 'result') { stopSoundEdit(); stopLanes(); return; }
+    if (loadingDeck) { stopSoundEdit(); stopLanes(); return; }
     const d = cur();
     syncAudio(d);
     if (mode === 'source') {
+      stopSoundEdit();
+      stopLanes();
       if (srcRange && d.v.currentTime >= srcRange.e) {
         if (queue.length) { const p = queue.shift(); srcRange = { clip: p.clip, e: p.end + 0.3 }; goto(p.clip, Math.max(0, p.start - 0.3), true); return; }
         pauseDeck(d); setPlaying(false); mode = 'plan'; badge(''); seek(lastGlobal, false);
@@ -1678,13 +2034,19 @@ const Player = (() => {
       highlight(srcRange && srcRange.clip, d.v.currentTime);
       return;
     }
-    if (peeking) return;
+    if (peeking) { stopLanes(); return; }
     const it = items[idx];
-    if (playing && !waitingFor && !scrubbing && !d.v.seeking && d.v.currentTime >= it.out - 0.015 - LOOK) advance();
+    if (Math.abs(gainOf(it, 'voice', d.v.currentTime) - appliedGain) > 0.002) applyVolume();   // свой уровень у куска и ключевые кадры
+    if (playing && !waitingFor && !scrubbing && !d.v.seeking && d.v.currentTime >= it.out - 0.015 - LOOK) {
+      advance();
+      return;
+    }
     else if (playing && !prep && !waitingFor && !scrubbing) prepareNext();
     applyZoom(it, d);
     syncScreen(it, d);
     if (!waitingFor && !scrubbing) lastGlobal = globalTime();
+    updateSoundEdit(lastGlobal, playing && !scrubbing && !waitingFor && !d.v.paused && !d.v.seeking, d.v.playbackRate);
+    updateLanes(d, playing && !scrubbing && !waitingFor && !d.v.paused && !d.v.seeking && d.v.readyState >= 3);
     TL.setHead(smoothHead(), playing && !scrubbing);
     $('#timeLabel').textContent = `${clock(lastGlobal)} / ${clock(S.plan ? S.plan.main_duration : total)}`;
     highlight(items[idx].clip, d.v.currentTime);
@@ -1712,7 +2074,7 @@ const Player = (() => {
     if (!d.v.requestVideoFrameCallback) return;
     const cb = (now, meta) => {
       d.v.requestVideoFrameCallback(cb);
-      if (d !== cur() || !playing || peeking || scrubbing || waitingFor || mode !== 'plan' || advTimer) return;
+      if (d !== cur() || !playing || peeking || scrubbing || waitingFor || loadingDeck || mode !== 'plan' || advTimer) return;
       const it = items[idx];
       if (!it || String(it.clip) !== d.v.dataset.clip) return;
       const fd = 1 / fpsOf(it.clip), rate = d.v.playbackRate || 1;
@@ -1763,14 +2125,14 @@ const Player = (() => {
   function syncScreen(it, d) {
     const view = S.settings.screen_view || 'cam';
     const tr = S.settings.show_track >= 0 ? S.settings.show_track : 0;
-    const ent = view !== 'cam' && it && it.scr ? it.scr.find(([si]) => S.analysis.screens[si] && (S.analysis.screens[si].track || 0) === tr) : null;
-    const on = ent && S.analysis.screens[ent[0]].direct;
+    const ent = view !== 'cam' && it ? screenAt(S.analysis.screens || [], S.analysis.clips[it.clip], d.v.currentTime, tr) : null;
+    const on = !!ent;
     sv.classList.toggle('on', !!on);
     $('#player').classList.toggle('has-screen', !!on);   // нет экрана в этом куске — показываем камеру как обычно
     if (!on) { if (!sv.paused) sv.pause(); return; }
     const si = ent[0];
     if (sv.dataset.si !== String(si)) { sv.dataset.si = String(si); sv.src = MOCKED ? '' : `/screen/${si}`; }
-    const want = ent[1] + (d.v.currentTime - it.in);
+    const want = ent[1];
     if (want < 0 || sv.readyState < 1) return;
     if (d.v.paused) { if (!sv.paused) sv.pause(); if (Math.abs(sv.currentTime - want) > 0.08 && !sv.seeking) sv.currentTime = want; return; }
     if (sv.paused) { sv.currentTime = want; sv.play().catch(() => {}); return; }
@@ -1781,13 +2143,15 @@ const Player = (() => {
   function seek(tt, play = playing) {
     if (!items.length) return;
     mode = 'plan'; srcRange = null;
+    applyVolume();
     idx = findItem(tt);
     const it = items[idx];
     const st = Math.min(Math.max(it.in + (tt - it.t), it.in), it.out - 0.02);
     lastGlobal = it.t + (st - it.in);
+    stopSoundEdit();
+    updateSoundEdit(lastGlobal, false);
     badge(it.kind === 'alt' ? t('badge_alt') : '');
     goto(it.clip, st, play);
-    preloadNext();
   }
   function bySource(clip, tt) {
     let best = null;
@@ -1804,6 +2168,12 @@ const Player = (() => {
       const first = !items.length;
       const keep = items.length && items[idx] ? { clip: items[idx].clip, t: cur().v.currentTime } : null;
       items = plan.timeline;
+      const edited = !MOCKED && S.audioItems?.some((p, i) => p.fade || Math.abs(p.t - items[i].t) > 0.0001);
+      if (editedSound !== !!edited) {
+        editedSound = !!edited;
+        if (!editedSound) stopSoundEdit(true);
+        applyVolume();
+      }
       total = Math.max(plan.duration, 0.001);
       if (!items.length) return;
       if (first) { seek(0, false); return; }
@@ -1815,6 +2185,11 @@ const Player = (() => {
       }
     },
     reset() {
+      pending++;
+      loadingDeck = 0;
+      prep = null;
+      editedSound = false;
+      stopSoundEdit(true);
       items = []; idx = 0; lastHl = null;
       decks.forEach((d) => { pauseDeck(d); d.v.removeAttribute('src'); d.a.removeAttribute('src'); d.v.dataset.clip = ''; d.v.load(); });
     },
@@ -1887,6 +2262,14 @@ const Player = (() => {
     },
     forcePlay() { if (!playing) this.toggle(); },
     time() { return lastGlobal; },
+    syncPosition() {
+      const it = items[findItem(lastGlobal)];
+      return it && { clip: it.clip, time: Math.min(it.out, it.in + Math.max(0, lastGlobal - it.t)) };
+    },
+    refreshSync() {
+      decks.forEach((d) => { d.v.dataset.key = ''; d.v.dataset.clip = ''; });
+      seek(lastGlobal, false);
+    },
     refreshZoom() { if (items[idx]) applyZoom(items[idx], cur()); },
     previewZoom(z, label) { zPreview = z; badge(z ? label : ''); if (items[idx]) applyZoom(items[idx], cur()); },
     debug() { return { idx, active, playing, mode, waitingFor, scrubbing, peeking, prep: prep && { ...prep }, advTimer: !!advTimer, pending }; },
@@ -2004,6 +2387,172 @@ $('#nowText').addEventListener('click', () => {
 });
 
 let WAVES = [], WAVE_FPS = 25;
+const decodeWave = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+/* ---------- несколько звуковых потоков в файле и громкость клипов ---------- */
+// Запись экрана из OBS: речь — в одном потоке, звук компьютера — в другом. Каждый такой поток —
+// своя аудиодорожка (A3…): у основного видео и у записей экрана на дополнительных дорожках.
+let STREAM_WAVES = {};
+async function loadStreamWaves(reset) {
+  if (reset) STREAM_WAVES = {};
+  const an = S.analysis;
+  if (!an || MOCKED || !extraLanes().length) return;
+  const res = await api('stream_waves');
+  if (S.analysis !== an) return;
+  STREAM_WAVES = {};
+  for (const [k, v] of Object.entries(res || {})) STREAM_WAVES[k] = decodeWave(v);
+  TL.redraw();
+}
+const dbOf = (it, lane) => (it && it.vol && it.vol[lane]) || 0;   // усиление клипа (G)
+// итоговая громкость в момент t исходника: усиление + уровень (линия и ключевые кадры)
+const gainOf = (it, lane, t) => (it ? Math.pow(10, Edit.dbAt(it, lane, t ?? it.in) / 20) : 1);
+const fmtDb = (db) => (db > 0 ? '+' : db < 0 ? '−' : '') + Math.abs(db).toFixed(Math.abs(db) % 1 ? 1 : 0) + ' ' + t('u_db');
+function extraLanes() {
+  const an = S.analysis;
+  if (!an) return [];
+  const out = [];
+  const xs = [...new Set(an.clips.flatMap((c) => (c.audioOnly ? [] : c.streams || [])))].sort((a, b) => a - b);
+  for (const k of xs) out.push({ lane: 'x' + k, stream: k, sub: t('lane_desk') });
+  const pairs = new Map();
+  for (const s of an.screens || []) for (const k of s.streams || []) pairs.set(`${s.track || 0}.${k}`, [s.track || 0, k]);
+  for (const [key, [tr, k]] of [...pairs].sort((a, b) => a[1][0] - b[1][0] || a[1][1] - b[1][1])) {
+    out.push({ lane: 's' + key, track: tr, stream: k, sub: t('lane_scr') });
+  }
+  return out;
+}
+function laneTitle(lane) {
+  const row = TL_ROWS().find((r) => r.lane === lane);
+  return row ? `${row.id} · ${t('lane_name_' + (lane === 'voice' ? 'voice' : lane === 'cam' ? 'cam' : lane[0] === 's' ? 'scr' : 'desk'))}` : lane;
+}
+function TL_ROWS() {
+  const an = S.analysis;
+  if (!an) return [];
+  const out = [];
+  const tr = [...new Set((an.screens || []).map((s) => s.track || 0))].sort((a, b) => b - a);
+  for (const k of tr) out.push({ id: 'V' + (k + 2), kind: 'video', h: 30, track: k, sub: (an.screens.find((s) => (s.track || 0) === k) || {}).name });
+  const ao = an.clips.length && an.clips.every((c) => c.audioOnly);
+  if (!ao) out.push({ id: 'V1', kind: 'video', h: 46 });
+  out.push({ id: 'A1', kind: 'audio', h: ao ? 72 : 54, sub: an.mics.length ? 'mic' : 'cam', lane: 'voice' });
+  if (!ao && an.mics.length && S.settings.camera_audio !== 'off') out.push({ id: 'A2', kind: 'audio', h: 20, cam: true, sub: 'cam', lane: 'cam' });
+  let n = out.filter((r) => r.kind === 'audio').length;
+  for (const l of ao ? [] : extraLanes()) out.push({ id: 'A' + (++n), kind: 'audio', h: 40, ...l });
+  return out;
+}
+/* Усиление звука (Audio Gain) — как окно G в Premiere: задать усиление, изменить на N дБ,
+   нормализовать максимальный пик или все пики. Ctrl+Z отменяет одним шагом. */
+const parseDb = (v) => { const x = parseFloat(String(v).replace(',', '.').replace(/[−–]/g, '-')); return Number.isFinite(x) ? x : null; };
+const fmtNum = (x) => String(Math.round(x * 10) / 10).replace('.', LANG === 'ru' ? ',' : '.');
+function lanesFor(ks) {   // куда применять: дорожка, по которой кликнули, иначе весь звук клипов
+  if (S.gainLane) return [S.gainLane];
+  const rows = TL_ROWS().filter((r) => r.kind === 'audio' && r.lane && !r.cam);
+  return rows.filter((r) => ks.some((k) => peakDb(S.items[k], r.lane) !== undefined)).map((r) => r.lane);
+}
+/** Пик клипа на дорожке, дБ без учёта усиления (по волне); null — волны нет; undefined — звука на дорожке у клипа нет. */
+function peakDb(it, lane) {
+  if (!it) return undefined;
+  const an = S.analysis;
+  let wave = null, from = it.in;
+  if (lane === 'voice') wave = WAVES[it.clip];
+  else if (lane[0] === 'x') {
+    if (!(an.clips[it.clip].streams || []).includes(+lane.slice(1))) return undefined;
+    wave = STREAM_WAVES[`c${it.clip}_${lane.slice(1)}`];
+  } else if (lane[0] === 's') {
+    const [tr, k] = lane.slice(1).split('.').map(Number);
+    const e = (it.scr || []).find((q) => ((an.screens || [])[q[0]]?.track || 0) === tr && (an.screens[q[0]].streams || []).includes(k));
+    if (!e) return undefined;
+    wave = STREAM_WAVES[`s${e[0]}_${k}`]; from = e[1];
+  } else return null;
+  if (!wave) return null;
+  const fps = WAVE_FPS || 200, a = Math.max(0, Math.floor(from * fps)), b = Math.min(wave.length, Math.ceil((from + it.out - it.in) * fps));
+  let m = 0;
+  for (let i = a; i < b; i++) if (wave[i] > m) m = wave[i];
+  return b > a ? 20 * Math.log10(Math.max(1e-5, Math.pow(m / 255, 1 / 0.6))) : null;
+}
+function closeGain() { const d = $('#gainDialog'); if (d) { d.close(); d.remove(); } }
+function openGain(ks) {
+  closeGain();
+  closeMenu();
+  ks = ks.filter((k) => S.edl[k]);
+  if (!ks.length) { toast(t('nothing_selected')); return; }
+  const lanes = lanesFor(ks);
+  if (!lanes.length) { toast(t('gain_no_audio')); return; }
+  const hasPeaks = lanes.some((l) => ks.some((k) => peakDb(S.items[k], l) != null));
+  let maxPeak = null;
+  for (const lane of lanes) for (const k of ks) {
+    const v = peakDb(S.items[k], lane);
+    if (v != null) maxPeak = Math.max(maxPeak ?? -Infinity, v + dbOf(S.edl[k], lane));
+  }
+  const first = dbOf(S.edl[ks[0]], lanes[0]);
+  const same = ks.every((k) => lanes.every((l) => dbOf(S.edl[k], l) === first));
+  const dlg = h('dialog', { id: 'gainDialog', class: 'gain-dialog' });
+  dlg.append(h('div', { class: 'gain-title' }, t('gain_title')),
+    h('div', { class: 'muted gain-sub' }, lanes.map(laneTitle).join(', ') + (ks.length > 1 ? ' · ' + t('gain_clips', ks.length) : '')));
+  const rows = {};
+  for (const [id, v] of [['set', same ? first : 0], ['adjust', 0], ['max', 0], ['all', 0]]) {
+    const disabled = (id === 'max' || id === 'all') && !hasPeaks;
+    const radio = h('input', { type: 'radio', name: 'gainMode', value: id, checked: id === 'adjust', disabled });
+    const num = h('input', { type: 'text', class: 'gain-num', value: fmtNum(v), inputmode: 'decimal', disabled, spellcheck: 'false' });
+    num.addEventListener('focus', () => { radio.checked = true; num.select(); });
+    num.addEventListener('keydown', (e) => {   // ↑ ↓ — по 1 дБ, Shift — по 0,1
+      if (e.code !== 'ArrowUp' && e.code !== 'ArrowDown') return;
+      e.preventDefault();
+      num.value = fmtNum((parseDb(num.value) ?? 0) + (e.code === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 0.1 : 1));
+    });
+    radio.addEventListener('change', () => num.focus());
+    rows[id] = { radio, num };
+    dlg.append(h('label', { class: 'gain-opt' + (disabled ? ' off' : '') }, radio, h('span', {}, t('gain_' + id)), num, h('span', { class: 'muted' }, t('u_db'))));
+  }
+  dlg.append(h('div', { class: 'gain-peak muted' }, t('gain_peak') + ': ' + (maxPeak == null ? '—' : fmtDb(Math.round(maxPeak * 10) / 10))));
+  const ok = h('button', { class: 'btn btn-primary', type: 'button' }, 'OK');
+  const cancel = h('button', { class: 'btn btn-secondary', type: 'button', onclick: closeGain }, t('close_cancel'));
+  dlg.append(h('div', { class: 'gain-btns' }, cancel, ok));
+  const apply = () => {
+    const mode = Object.keys(rows).find((id) => rows[id].radio.checked);
+    const v = parseDb(rows[mode].num.value);
+    if (v == null) { rows[mode].num.focus(); return; }
+    let e = S.edl;
+    const clamp = (x) => Math.max(-60, Math.min(60, x));
+    for (const lane of lanes) {
+      const top = Math.max(...ks.map((k) => (peakDb(S.items[k], lane) ?? -Infinity) + dbOf(S.edl[k], lane)));
+      for (const k of ks) {
+        const cur = dbOf(S.edl[k], lane), pk = peakDb(S.items[k], lane);
+        if (pk === undefined) continue;
+        let g = cur;
+        if (mode === 'set') g = v;
+        else if (mode === 'adjust') g = cur + v;
+        else if (mode === 'max' && Number.isFinite(top)) g = cur + (v - top);
+        else if (mode === 'all' && pk != null) g = v - pk;
+        e = Edit.setVol(e, [k], lane, clamp(g));
+      }
+    }
+    closeGain();
+    commit(e, true);
+  };
+  ok.addEventListener('click', apply);
+  dlg.addEventListener('keydown', (e) => { if (e.code === 'Enter' || e.code === 'NumpadEnter') { e.preventDefault(); apply(); } });
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  rows.adjust.num.focus();
+}
+function gainTargets(i) {
+  if (i != null) return S.sel.has(i) ? [...S.sel] : [i];
+  if (S.sel.size) return [...S.sel];
+  const a = Edit.at(S.edl, Player.time());
+  return a.k >= 0 ? [a.k] : [];
+}
+function gainMenuItem(ks, lane) {
+  const db = dbOf(S.edl[ks[0]], lane);
+  return { label: t('ctx_gain'), sub: (db ? fmtDb(db) + ' · ' : '') + Keys.label('audio_gain'), fn: () => { S.gainLane = lane; setTimeout(() => openGain(ks), 0); } };
+}
+function levelMenuItems(k, lane, band) {   // ключевые кадры громкости в меню клипа
+  const out = [];
+  if (band?.j != null) out.push({ label: t('key_delete'), sub: 'Delete', fn: () => deleteKey({ k, lane, j: band.j }) });
+  const v = S.edl[k]?.lvl?.[lane];
+  if (Array.isArray(v)) out.push({ label: t('key_clear'), fn: () => commit(Edit.setLevel(S.edl, k, lane, null), true) });
+  else if (v) out.push({ label: t('level_reset'), sub: fmtDb(v), fn: () => commit(Edit.setLevel(S.edl, k, lane, null), true) });
+  return out;
+}
 const TL = createTimeline({
   canvas: $('#tlCanvas'), mmCanvas: $('#mmCanvas'), mmWrap: $('#minimap'), mmView: $('#mmView'),
   slider: $('#zoomSlider'), tip: $('#tlTip'), frameWord: '',
@@ -2012,35 +2561,56 @@ const TL = createTimeline({
   onScrubEnd: (tt) => Player.endScrub(tt),
   cuts: () => CUTS,
   onCutClick: (c) => openCutCard(c),
-  tracks: () => {
-    const an = S.analysis;
-    if (!an) return [];
-    const out = [];
-    const tr = [...new Set((an.screens || []).map((s) => s.track || 0))].sort((a, b) => b - a);
-    for (const k of tr) out.push({ id: 'V' + (k + 2), kind: 'video', h: 30, track: k, sub: (an.screens.find((s) => (s.track || 0) === k) || {}).name });
-    const ao = an.clips.length && an.clips.every((c) => c.audioOnly);
-    if (!ao) out.push({ id: 'V1', kind: 'video', h: 46 });
-    out.push({ id: 'A1', kind: 'audio', h: ao ? 72 : 54, sub: an.mics.length ? 'mic' : 'cam' });
-    if (!ao && an.mics.length && S.settings.camera_audio !== 'off') out.push({ id: 'A2', kind: 'audio', h: 20, cam: true, sub: 'cam' });
-    return out;
-  },
+  tracks: TL_ROWS,
   wave: (clip) => WAVES[clip] || null,
+  streamWave: (key) => STREAM_WAVES[key] || null,
+  clipHasStream: (clip, k) => (S.analysis.clips[clip]?.streams || []).includes(k),
+  screenHasStream: (si, k) => ((S.analysis.screens || [])[si]?.streams || []).includes(k),
+  gainOf: dbOf,
+  dbAt: (it, lane, t) => Edit.dbAt(it, lane, t),
+  levelAt: (it, lane, t) => Edit.levelAt(it, lane, t),
+  selectedKey: () => S.selKey,
+  onKeySelect: (key) => { S.selKey = key; if (key) { S.sel = new Set(); S.selCut = null; } TL.redraw(); },
+  onLevel: (k, lane, value, token) => {   // линия громкости тянется: история — один шаг на всё перетаскивание
+    if (levelToken !== token) { levelToken = token; Edit.push(curState()); markDirty(); }
+    S.edl = Edit.setLevel(S.edl, k, lane, value);
+    S.manual = true;
+    if (Array.isArray(value) && S.selKey && S.selKey.k === k && S.selKey.lane === lane) S.selKey = { ...S.selKey, j: Math.min(S.selKey.j, value.length - 1) };
+    cancelAnimationFrame(levelRaf);
+    levelRaf = requestAnimationFrame(() => renderEDL(false));
+  },
+  onLevelEnd: () => { cancelAnimationFrame(levelRaf); renderEDL(false); },
+  get dbWord() { return t('u_db'); },
+  onRow: (row) => { S.gainLane = row.kind === 'audio' && row.lane ? row.lane : null; },
   get waveFps() { return WAVE_FPS; },
   trackOf: (si) => ((S.analysis.screens || [])[si] || {}).track || 0,
   screenName: (si) => ((S.analysis.screens || [])[si] || {}).name || '',
   tool: () => S.tool,
   snapping: () => snapping(),
   selection: () => S.sel,
+  clipLane: () => S.clipLane,
+  audioItems: (preview) => preview ? Edit.audioLayout(preview, audioHandles) : S.audioItems || [],
+  linkedSelection: () => S.linkedSelection !== false,
+  frame: editFrame,
   marks: () => S.marks,
   onSelect: selectClip,
   onSelectRange: selectRange,
   onSelectSet: selectSet,
-  selectedCut: () => (S.selCut != null && S.items && S.items[S.selCut + 1] ? S.items[S.selCut + 1].t : null),
+  selectedCut: () => {
+    if (S.selCut == null) return null;
+    const lane = S.cutLane, items = lane === 'audio' ? S.audioItems : S.items;
+    return items?.[S.selCut + 1] ? { time: items[S.selCut + 1].t, lane } : null;
+  },
+  onSelectCut: (k, lane) => {
+    closeCutCard();
+    S.sel = new Set(); S.selCut = k; S.cutLane = lane;
+    TL.redraw();
+  },
   onPointerStart: () => { if (cutOpen) closeCutCard(); },
   onCutAt: (tt, e) => {
     const k = cutAt(tt);
     if (k < 0) return;
-    S.sel = new Set(); S.selCut = k;
+    S.sel = new Set(); S.selCut = k; S.cutLane = null;
     const c = CUTS[k];
     if (c) openCutCard(c, e);
     TL.redraw();
@@ -2049,14 +2619,32 @@ const TL = createTimeline({
   onEdit: (op) => runOp(op),
   onEdgeFrame: (clip, src) => { if (!Player.debug().playing) Player.peek(clip, src); },   // во время просмотра не останавливаем
   onDragEnd: () => Player.unpeek(),
-  onContext: (it, e, i) => {
+  onContext: (it, e, i, audioCut, row, band) => {
+    const fake = { getBoundingClientRect: () => ({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }) };
+    const audioRow = row && row.kind === 'audio' && row.lane && !row.cam;
+    if (band?.j != null) {   // правый клик по ключевому кадру
+      openMenu(fake, laneTitle(row.lane), levelMenuItems(i, row.lane, band));
+      return;
+    }
+    if (row && row.track != null) {   // дорожка записи экрана: только громкость её звука
+      if (audioRow) openMenu(fake, laneTitle(row.lane), [gainMenuItem(gainTargets(i), row.lane), ...levelMenuItems(i, row.lane)]);
+      return;
+    }
+    if (audioCut != null) {
+      S.sel = new Set(); S.selCut = audioCut; S.cutLane = 'audio'; TL.redraw();
+      const entries = [{ label: t('k_audio_fade'), sub: Keys.label('audio_fade'), fn: applyAudioFade }];
+      if (S.audioItems[audioCut + 1]?.fade) entries.push({ label: t('audio_remove_fade'), fn: deleteSelected });
+      openMenu(fake, 'A1', entries);
+      return;
+    }
     const ps = it.phrases.map((id) => S.analysis.phrases[id]).filter(Boolean);
     const items = [{ label: t('ctx_delete'), sub: Keys.label('ripple_delete'), fn: () => runOp({ type: 'delete', ks: S.sel.has(i) ? [...S.sel] : [i] }) }];
+    if (row && row.kind === 'audio' && row.lane) items.unshift(gainMenuItem(gainTargets(i), row.lane), ...(audioRow ? levelMenuItems(i, row.lane) : []));
+    else if (row && row.kind === 'video') items.unshift({ label: t('ctx_gain'), sub: Keys.label('audio_gain'), fn: () => { S.gainLane = null; setTimeout(() => openGain(gainTargets(i)), 0); } });
     items.push({ label: t('ctx_label'), sub: '›', fn: () => { const ks = S.sel.has(i) ? [...S.sel] : [i]; setTimeout(() => openMenu(fake, t('ctx_label'), labelMenuItems(ks)), 0); } });
     items.push({ label: t('ctx_split_here'), sub: Keys.label('split'), fn: () => { Player.seek(Math.max(Player.time(), it.t), false); splitAtHead(); } });
     items.push({ label: t('re_ctx'), sub: Keys.label('reanalyze'), fn: () => reanalyzeRegion(S.sel.has(i) ? [...S.sel] : [i]) });
     for (const p of ps.slice(0, 6)) items.push({ label: t('remove_phrase', p.words.map((w) => w[0]).join(' ').slice(0, 44)), fn: () => setStatus([p], 'bad') });
-    const fake = { getBoundingClientRect: () => ({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }) };
     openMenu(fake, `${S.analysis.clips[it.clip].name} · ${tc(it.in)}–${tc(it.out)}`, items);
   },
   label: (it) => {
@@ -2079,13 +2667,162 @@ $('#zoomOut').addEventListener('click', () => TL.zoomOut());
 $('#zoomFit').addEventListener('click', () => TL.fit());
 Player.init();
 
+$('#syncBtn').addEventListener('click', () => {
+  const tr = (ru, en) => LANG === 'ru' ? ru : en;
+  const pos = Player.syncPosition();
+  const c = pos && S.analysis.clips[pos.clip];
+  if (MOCKED || !c?.sync?.ok || c.audioOnly || !S.ready[pos.clip]) {
+    toast(tr('Поставь курсор на видео с синхронизированным микрофоном', 'Place the playhead on video synced to a microphone'));
+    return;
+  }
+  Player.pause();
+  const at = Math.min(Math.max(0, c.duration - 0.04), pos.time);
+  const step = 1 / (c.fps || 25);
+  const from = Math.min(Math.floor(at / step) * step, c.duration - step);
+  const points = c.syncPoints || [];
+  const active = points.filter((p) => p.start <= at).at(-1);
+  let offset = syncOffset(c, at), data = null, sampleRequest = 0, raf = 0;
+  const dlg = h('dialog', { id: 'syncDialog', class: 'sync-dialog' });
+  const video = h('video', { src: `/media/${pos.clip}`, controls: true, preload: 'metadata' });
+  const audio = h('audio', { src: `/syncmic/${c.sync.mic}`, preload: 'metadata' });
+  const camera = h('canvas', { width: 800, height: 48, 'aria-label': tr('Волна камеры', 'Camera waveform') });
+  const mic = h('canvas', { id: 'syncDialogMic', width: 800, height: 48, 'aria-label': tr('Волна микрофона', 'Microphone waveform') });
+  const value = h('input', { type: 'number', step: '0.001', 'aria-label': tr('Смещение в секундах', 'Offset in seconds') });
+  const scope = h('select', { 'aria-label': tr('Область правки', 'Correction scope') },
+    h('option', { value: 'point' }, tr(`С исходного кадра ${tc(from)}`, `From source frame ${tc(from)}`)),
+    active && h('option', { value: 'active' }, tr(`Изменить точку ${tc(active.start)}`, `Edit point at ${tc(active.start)}`)),
+    h('option', { value: 'all' }, tr('Весь исходник', 'Whole source clip')));
+  const status = h('div', { class: 'set-desc', role: 'status' });
+  const listen = h('select', { 'aria-label': tr('Что слушать', 'Audio to monitor') },
+    h('option', { value: 'mic' }, tr('Микрофон', 'Microphone')),
+    c.direct && c.hasCameraAudio && h('option', { value: 'cam' }, tr('Камера', 'Camera')));
+  const button = (label, fn, cls = 'btn-secondary') => h('button', { class: 'btn ' + cls, onclick: fn }, label);
+  const suggestion = button(tr('Применить подсказку', 'Use suggestion'), () => setOffset(data.suggestion));
+  suggestion.disabled = true;
+
+  function draw(canvas, peaks, first, duration, shift) {
+    const ctx = canvas.getContext('2d'), { width, height } = canvas;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = '#6aabf5';
+    const scale = Math.max(0.001, ...peaks) / (height * 0.45);
+    peaks.forEach((amp, i) => {
+      const x = (first + i / 100 - data.start - shift) * width / duration;
+      const bar = amp / scale;
+      ctx.fillRect(x, height / 2 - bar, Math.max(1, width / duration / 100), 2 * bar);
+    });
+    ctx.fillStyle = '#ecae57';
+    ctx.fillRect((at - data.start) * width / duration, 0, 2, height);
+  }
+  function paint() {
+    if (!data) return;
+    draw(camera, data.camera, data.start, data.length, 0);
+    draw(mic, data.mic, data.micStart, data.length, offset);
+  }
+  function align(force = false) {
+    video.muted = listen.value !== 'cam';
+    const want = video.currentTime + offset;
+    if (!video.muted || video.paused || video.seeking || video.readyState < 2 ||
+        audio.readyState < 1 || want < 0 || want >= audio.duration) {
+      audio.pause();
+      return;
+    }
+    if (!audio.seeking && (force || Math.abs(audio.currentTime - want) > 0.10)) audio.currentTime = want;
+    if (audio.paused) audio.play().catch(() => {});
+  }
+  function setOffset(next) {
+    if (!Number.isFinite(next) || Math.abs(next) > 86400) return;
+    offset = Math.round(next * 10000) / 10000;
+    value.value = offset;
+    align(true);
+    paint();
+  }
+  async function sample() {
+    const id = ++sampleRequest;
+    suggestion.disabled = true;
+    status.textContent = tr('Сравниваю звук вокруг выбранного кадра…', 'Comparing audio around the selected frame…');
+    try {
+      const next = await api('sync_sample', pos.clip, at, offset);
+      if (!dlg.open || id !== sampleRequest) return;
+      data = next;
+      suggestion.disabled = data?.suggestion == null;
+      status.textContent = suggestion.disabled ? tr('Уверенного совпадения в пределах ±4 с нет.', 'No reliable match within ±4 s.') :
+        tr(`Подсказка по звуку: ${secFmt(data.suggestion)}`, `Suggested offset: ${secFmt(data.suggestion)}`);
+      paint();
+    } catch {
+      if (dlg.open && id === sampleRequest) status.textContent = tr('Не удалось прочитать звуковые волны.', 'Could not read waveforms.');
+    }
+  }
+  let drag = null;
+  mic.addEventListener('pointerdown', (e) => {
+    if (!data) return;
+    drag = { x: e.clientX, offset };
+    mic.setPointerCapture(e.pointerId);
+  });
+  mic.addEventListener('pointermove', (e) => {
+    if (drag) setOffset(drag.offset - (e.clientX - drag.x) * data.length / mic.clientWidth);
+  });
+  for (const event of ['pointerup', 'lostpointercapture']) mic.addEventListener(event, () => { drag = null; });
+  value.addEventListener('change', () => setOffset(value.valueAsNumber));
+  listen.addEventListener('change', () => align(true));
+  video.addEventListener('loadedmetadata', () => { video.currentTime = at; }, { once: true });
+  video.addEventListener('error', () => { status.textContent = tr('Не удалось открыть видео.', 'Could not open video.'); });
+  audio.addEventListener('error', () => { status.textContent = tr('Не удалось воспроизвести файл микрофона.', 'Could not play the microphone file.'); });
+  const loop = () => { align(); raf = requestAnimationFrame(loop); };
+  let saving = false;
+  async function save(next) {
+    if (saving) return;
+    saving = true;
+    try {
+      status.textContent = tr('Обновляю звуковую волну…', 'Updating the waveform…');
+      const updated = await api('set_sync_points', pos.clip, next);
+      if (!updated) throw new Error();
+      c.syncPoints = next;
+      c.waveSync = updated.key;
+      WAVES[pos.clip] = decodeWave(updated.wave);
+      markDirty();
+      dlg.close();
+      renderEDL(false);
+      Player.refreshSync();
+    } catch {
+      status.textContent = tr('Не удалось сохранить точку.', 'Could not save the sync point.');
+    } finally { saving = false; }
+  }
+  const apply = button(tr('Применить', 'Apply'), () => {
+    if (scope.value === 'all') { save([{ start: 0, offset }]); return; }
+    const start = scope.value === 'active' ? active.start : Math.max(0, +from.toFixed(4));
+    save([...points.filter((p) => p.start !== start), { start, offset }].sort((a, b) => a.start - b.start));
+  }, 'btn-primary');
+  dlg.addEventListener('cancel', (e) => { if (saving) e.preventDefault(); });
+  dlg.addEventListener('close', () => { cancelAnimationFrame(raf); audio.pause(); video.pause(); dlg.remove(); });
+  dlg.append(
+    h('h2', {}, t('sync_edit')),
+    h('div', { class: 'set-desc' }, `${c.name} · ${tc(at)}`),
+    video, audio,
+    h('div', { class: 'sync-row' }, listen, button(tr('К выбранному кадру', 'Back to selected frame'), () => { video.currentTime = at; })),
+    h('label', {}, tr('Звук камеры', 'Camera audio'), camera),
+    h('label', {}, tr('Микрофон · перетащи волну', 'Microphone · drag the waveform'), mic),
+    h('div', { class: 'sync-row' }, h('label', {}, tr('Смещение, с ', 'Offset, s '), value),
+      button('← 1', () => setOffset(offset + step)), button('1 →', () => setOffset(offset - step))),
+    h('div', { class: 'sync-row' }, button(tr('Сравнить волны', 'Compare waveforms'), sample), suggestion),
+    status,
+    h('div', { class: 'sync-row' }, scope, apply,
+      active && button(tr('Удалить эту точку', 'Remove this point'), () => save(points.filter((p) => p !== active))),
+      button(tr('Закрыть', 'Close'), () => { if (!saving) dlg.close(); })));
+  document.body.append(dlg);
+  dlg.showModal();
+  setOffset(offset);
+  loop();
+  sample();
+});
+
 /* ---------- просмотр дублей прямо в плеере: монтаж стоит на месте, Esc — назад ---------- */
 const SourceMon = (() => {
   const box = $('#srcMon'), v = $('#smVideo'), a = $('#smAudio');
   let list = [], k = 0, open = false, raf = 0, startAt = 0, endAt = 0, wasPlaying = false;
   const cur = () => list[k];
   const clipOf = () => S.analysis.clips[cur().clip];
-  const sepA = () => clipOf().sepAudio && !MOCKED;
+  const sepA = () => (clipOf().sepAudio || clipOf().syncPoints?.length) && !MOCKED;
+  const audioTime = (c, time) => time + (c.syncPoints?.length ? 0 : c.aOff || 0);
   const text = (p) => p.words.map((w) => w[0]).join(' ');
   function takesOf(p) {   // все дубли этой фразы, по порядку
     if (!(p.takes > 1)) return [p];
@@ -2119,14 +2856,17 @@ const SourceMon = (() => {
     if (v.dataset.clip !== key) {
       v.dataset.clip = key;
       v.src = MOCKED ? '' : `/media/${p.clip}`;
-      if (sepA()) a.src = `/audio/${p.clip}`; else a.removeAttribute('src');
     }
+    if (sepA()) {
+      const path = c.syncPoints?.length ? alignedAudioUrl(p.clip, c) : `/audio/${p.clip}`;
+      if (a.getAttribute('src') !== path) a.src = path;
+    } else a.removeAttribute('src');
     v.muted = sepA();
     const vol = muted() ? 0 : Math.min(1, S.settings.volume ?? 1);
     v.volume = a.volume = vol;
     const run = () => {
       v.currentTime = startAt;
-      if (sepA()) a.currentTime = Math.max(0, startAt + (c.aOff || 0));
+      if (sepA()) a.currentTime = Math.max(0, audioTime(c, startAt));
       if (play) { v.play().catch(() => {}); if (sepA()) a.play().catch(() => {}); }
     };
     if (v.readyState >= 1 || MOCKED) run(); else v.addEventListener('loadedmetadata', run, { once: true });
@@ -2141,9 +2881,12 @@ const SourceMon = (() => {
     $('#smFill').style.width = `${Math.min(1, Math.max(0, (v.currentTime - startAt) / dur)) * 100}%`;
     $('#smPlay').innerHTML = v.paused ? ICON.play : ICON.pause;
     if (sepA() && !v.paused) {
-      const want = v.currentTime + (c.aOff || 0);
-      if (a.paused) a.play().catch(() => {});
-      if (Math.abs(a.currentTime - want) > 0.12) a.currentTime = want;
+      const want = audioTime(c, v.currentTime);
+      if (want < 0 || want >= a.duration) a.pause();
+      else if (!a.seeking) {
+        if (Math.abs(a.currentTime - want) > 0.12) a.currentTime = want;
+        if (a.paused) a.play().catch(() => {});
+      }
     }
     if (!v.paused && v.currentTime >= endAt) { v.pause(); a.pause(); }
   }
@@ -2178,7 +2921,7 @@ const SourceMon = (() => {
     const r = e.currentTarget.getBoundingClientRect();
     const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
     v.currentTime = startAt + f * (endAt - startAt);
-    if (sepA()) a.currentTime = v.currentTime + (clipOf().aOff || 0);
+    if (sepA()) a.currentTime = Math.max(0, audioTime(clipOf(), v.currentTime));
   });
   return {
     open(ps, wordIndex) {
@@ -2468,7 +3211,10 @@ async function saveProject(saveAs) {
   loadRecent();
   return true;
 }
-async function openProject(path) {
+function openProject(path) {
+  return beforeLeavingEdit(() => loadProject(path));
+}
+async function loadProject(path) {
   const r = await api('open_project', path || null);
   if (!r) return;
   if (r.error) { toast(r.error, { error: true, ms: 8000 }); return; }
@@ -2483,7 +3229,7 @@ function restoreUi(ui) {
   if (!ui) return;
   S.overrides = ui.overrides || {}; S.wordOverrides = ui.wordOverrides || {}; S.marks = ui.marks || {};
   if (ui.manual && ui.edl && ui.edl.length) { S.manual = true; S.edl = ui.edl; S.autoEdl = ui.autoEdl || edlFromPlan(S.plan); }
-  renderEDL(true);
+  renderResult(true);
   if (ui.view) TL.setView(ui.view.v0, ui.view.vd);
   if (ui.time != null) Player.seek(Math.min(ui.time, Math.max(0, S.dur - 0.05)), false);
 }
@@ -2502,13 +3248,25 @@ async function loadRecent() {
 $('#saveProjBtn').addEventListener('click', () => saveProject(false));
 $('#openProjBtn').addEventListener('click', () => openProject());
 // закрытие с несохранённой нарезкой — спрашиваем
-function askClose() {
-  if (!S.dirty || !S.analysis) { api('win_close'); return; }
+let leaveEditAction = null;
+function beforeLeavingEdit(action) {
+  if (!S.dirty || !S.analysis) return action();
+  leaveEditAction = action;
   $('#closeAsk').hidden = false;
 }
-$('#closeCancel').addEventListener('click', () => { $('#closeAsk').hidden = true; });
-$('#closeDiscard').addEventListener('click', () => { S.dirty = false; api('win_close'); });
-$('#closeSave').addEventListener('click', async () => { if (await saveProject(false)) api('win_close'); else $('#closeAsk').hidden = true; });
+function dismissLeaveEdit() {
+  const action = leaveEditAction;
+  leaveEditAction = null;
+  $('#closeAsk').hidden = true;
+  return action;
+}
+function askClose() { return beforeLeavingEdit(() => api('win_close')); }
+$('#closeCancel').addEventListener('click', dismissLeaveEdit);
+$('#closeDiscard').addEventListener('click', () => dismissLeaveEdit()?.());
+$('#closeSave').addEventListener('click', async () => {
+  const action = dismissLeaveEdit();
+  if (await saveProject(false)) await action?.();
+});
 
 /* ---------- дозаписанные исходники — в конец монтажа ---------- */
 async function appendSources(dropped) {
@@ -2543,11 +3301,14 @@ const RUN = {
   prev_edit: () => goEdit(-1), next_edit: () => goEdit(1), go_start: () => Player.seek(0, false), go_end: () => Player.seek(Math.max(0, S.dur - 0.04), false),
   tool_select: () => setTool('select'), tool_razor: () => setTool('razor'), tool_ripple: () => setTool('ripple'), tool_roll: () => setTool('roll'),
   tool_slip: () => setTool('slip'), tool_hand: () => setTool('hand'), snap: toggleSnap,
+  audio_fade: applyAudioFade, linked_selection: toggleLinkedSelection,
+  audio_gain: () => openGain(gainTargets()),
   label_1: () => setLabel(1), label_2: () => setLabel(2), label_3: () => setLabel(3), label_4: () => setLabel(4), label_5: () => setLabel(5), label_6: () => setLabel(6), label_clear: () => setLabel(null),
   zoom_panel: () => ZoomPanel.toggle(),
   split: () => { closeCutCard(); splitAtHead(); }, ripple_delete: () => { if (S.sel.size) closeCutCard(); deleteSelected(); }, trim_start: () => trimToHead('start'), trim_end: () => trimToHead('end'),
   mark_in: () => setMark('in'), mark_out: () => setMark('out'), clear_marks: () => { S.marks = {}; TL.redraw(); }, extract: extractMarks,
-  undo, redo, select_all: () => { S.sel = new Set(S.items.map((_, i) => i)); TL.redraw(); }, deselect: () => { S.sel = new Set(); TL.redraw(); closeMenu(); },
+  undo, redo, select_all: () => { S.sel = new Set(S.items.map((_, i) => i)); S.clipLane = null; S.selCut = null; TL.redraw(); },
+  deselect: () => { S.sel = new Set(); S.selCut = null; TL.redraw(); closeMenu(); },
   zoom_in: () => TL.zoomIn(), zoom_out: () => TL.zoomOut(), zoom_fit: () => TL.fit(),
   find: () => { document.querySelector('.side-tab[data-tab="text"]').click(); $('#searchInput').focus(); $('#searchInput').select(); },
   export: () => exportXml(), reanalyze: () => reanalyzeRegion(),
@@ -2558,6 +3319,7 @@ const ANYWHERE = new Set(['ui_zoom_in', 'ui_zoom_out', 'ui_zoom_reset', 'open_pr
 let capturingKey = null;
 document.addEventListener('keydown', (e) => {
   if (capturingKey) return;
+  if ($('#syncDialog')?.open || $('#gainDialog')?.open) return;
   if (e.target.closest('input,textarea,[contenteditable]')) return;
   if (SourceMon.isOpen()) {
     if (e.code === 'Escape') { e.preventDefault(); SourceMon.close(); }
@@ -2622,8 +3384,9 @@ const App = {
     S.manual = false; S.edl = []; S.sel = new Set(); S.marks = {};
     $('#player').classList.toggle('audio-only', S.analysis.clips.length > 0 && S.analysis.clips.every((c) => c.audioOnly));
     Edit.clearHistory();
-    WAVES = (data.wave || []).map((b64) => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; });
+    WAVES = (data.wave || []).map(decodeWave);
     WAVE_FPS = data.waveFps || 25;
+    loadStreamWaves(true);
     Edit.setSourceDurations((c) => (S.analysis.clips[c] ? S.analysis.clips[c].duration : Infinity));
     closeCutCard();
     S.filter = 'all';
@@ -2631,12 +3394,14 @@ const App = {
     S.ready = S.analysis.clips.map((c) => !!c.ready);
     S.busy = false; renderModelState();
     indexPhrases();
-    setTimeout(() => {
+    const showEdit = () => {
       show('result');
       renderSettings($('#liveSettings'), SETTINGS_LIVE, onLiveSetting);
-      renderResult(true);
       if (restore) restoreUi(restore);
-    }, restore ? 0 : 300);
+      else renderResult(true);
+    };
+    if (restore) showEdit();
+    else setTimeout(showEdit, 300);
   },
   // дозаписанные исходники разобраны: добавляем в конец, ручная работа остаётся
   async appended({ added }) {
@@ -2646,7 +3411,8 @@ const App = {
     S.analysis = data.analysis;
     S.plan = data.plan;
     indexPhrases();
-    WAVES = (data.wave || []).map((b64) => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; });
+    WAVES = (data.wave || []).map(decodeWave);
+    loadStreamWaves(true);
     S.ready = S.analysis.clips.map((c, i) => S.ready[i] || !!c.ready);
     const fresh = edlFromPlan(S.plan);
     if (S.manual && S.autoEdl) { S.edl = Edit.rebase(S.autoEdl, S.edl, fresh); S.autoEdl = fresh; }
@@ -2689,10 +3455,10 @@ const App = {
     if (error) toast(t('proxy_fail') + error, { error: true, ms: 8000 });
     else if (light === 'half') {
       S.analysis.clips[clip].halfReady = true;
-      if (S.settings.preview_quality === 'half' && Player.currentClip() === clip) Player.reloadCurrent();
+      if (S.settings.preview_quality === 'half' && Player.currentClip() === clip && !Player.debug().playing) Player.reloadCurrent();
     } else if (light) {
       S.analysis.clips[clip].lightReady = true;
-      if (S.settings.preview_quality === 'light' && Player.currentClip() === clip) Player.reloadCurrent();
+      if (S.settings.preview_quality === 'light' && Player.currentClip() === clip && !Player.debug().playing) Player.reloadCurrent();
     } else { S.ready[clip] = true; S.analysis.clips[clip].lightReady = S.analysis.clips[clip].lightReady || !S.analysis.clips[clip].direct; Player.proxyReady(clip); }
     renderProxyNote();
   },
@@ -2952,11 +3718,11 @@ function renderModelCallout() {
   S.modelState = st.modelState;
   applyTheme(S.settings.theme || 'system');   // источник правды — настройки программы, а не память браузера
   Keys.use(S.settings.hotkey_preset || 'premiere', S.settings.hotkeys);
-  renderTools();
   applyZoom(S.settings.ui_zoom || 1, false);
   Player.setVolume(S.settings.volume ?? 1);
   setLang(S.settings.ui_lang || LANG, false);
   renderVolume();
   S.view = null; show('files');
   if (S.settings.auto_update !== false) setTimeout(() => checkUpdate(false), 4000);
+  if (st.startupProject) await openProject(st.startupProject);
 })();

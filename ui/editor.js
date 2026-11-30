@@ -9,6 +9,7 @@ const Edit = (() => {
   const r3 = (x) => Math.round(x * 1000) / 1000;
   const snapF = (x) => Math.round(x * FPS) / FPS;
   const clone = (edl) => edl.map((p) => ({ ...p }));   // у куска могут быть метка цвета (lab) и зум (z)
+  const withoutAudioEdge = ({ audio, ...piece }) => piece;
   let srcDur = () => Infinity;          // длительность исходника клипа (задаётся из приложения)
 
   function setSourceDurations(fn) { srcDur = fn; }
@@ -18,7 +19,7 @@ const Edit = (() => {
     const p = edl[k];
     if (!p || tSrc <= p.in + MIN || tSrc >= p.out - MIN) return edl;
     const e = clone(edl);
-    e.splice(k, 1, { ...p, out: r3(tSrc) }, { ...p, in: r3(tSrc) });
+    e.splice(k, 1, { ...p, out: r3(tSrc) }, { ...withoutAudioEdge(p), in: r3(tSrc) });
     return e;
   }
   /** Удалить куски со сдвигом (ripple delete). */
@@ -80,7 +81,7 @@ const Edit = (() => {
       t = b;
       if (b <= g0 || a >= g1) { out.push({ ...p }); continue; }
       if (a < g0) out.push({ ...p, out: r3(p.in + (g0 - a)) });
-      if (b > g1) out.push({ ...p, in: r3(p.in + (g1 - a)) });
+      if (b > g1) out.push({ ...(a < g0 ? withoutAudioEdge(p) : p), in: r3(p.in + (g1 - a)) });
     }
     return out.filter((p) => p.out - p.in >= FRAME);
   }
@@ -90,7 +91,7 @@ const Edit = (() => {
     for (const p of edl) {
       if (p.clip !== clip || p.out <= a || p.in >= b) { out.push({ ...p }); continue; }
       if (p.in < a - FRAME) out.push({ ...p, out: r3(a) });
-      if (p.out > b + FRAME) out.push({ ...p, in: r3(b) });
+      if (p.out > b + FRAME) out.push({ ...(p.in < a - FRAME ? withoutAudioEdge(p) : p), in: r3(b) });
     }
     return out;
   }
@@ -107,7 +108,7 @@ const Edit = (() => {
     const out = [];
     for (const p of e) {
       const last = out[out.length - 1];
-      if (last && last.clip === p.clip && Math.abs(last.out - p.in) < 0.005 && last.lab === p.lab && JSON.stringify(last.z) === JSON.stringify(p.z)) last.out = p.out;
+      if (last && !p.audio && last.clip === p.clip && Math.abs(last.out - p.in) < 0.005 && last.lab === p.lab && JSON.stringify(last.z) === JSON.stringify(p.z) && JSON.stringify(last.vol || {}) === JSON.stringify(p.vol || {}) && JSON.stringify(last.lvl || {}) === JSON.stringify(p.lvl || {})) last.out = p.out;
       else out.push({ ...p });
     }
     return out;
@@ -124,6 +125,51 @@ const Edit = (() => {
   function setAttr(edl, ks, key, val) {
     const e = clone(edl);
     for (const k of ks) if (e[k]) { if (val == null) delete e[k][key]; else e[k][key] = val; }
+    return e;
+  }
+  /* Громкость как в Premiere — два слоя:
+     vol[lane] — усиление клипа (Audio Gain, клавиша G), дБ;
+     lvl[lane] — уровень (жёлтая линия на клипе): число дБ или ключевые кадры [[время исходника, дБ], …].
+     Дорожки: voice (A1), cam (A2), x<k> (звук компьютера), s<дорожка>.<k> (звук записи экрана). */
+  const r1 = (x) => Math.round(x * 10) / 10;
+  function levelAt(p, lane, t) {
+    const v = p && p.lvl && p.lvl[lane];
+    if (v == null) return 0;
+    if (!Array.isArray(v)) return v;
+    if (!v.length) return 0;
+    if (t <= v[0][0]) return v[0][1];
+    for (let i = 1; i < v.length; i++) {
+      if (t <= v[i][0]) {
+        const [t0, a] = v[i - 1], [t1, b] = v[i];
+        return t1 > t0 ? a + (b - a) * (t - t0) / (t1 - t0) : b;
+      }
+    }
+    return v[v.length - 1][1];
+  }
+  const gainDb = (p, lane) => (p && p.vol && p.vol[lane]) || 0;
+  const dbAt = (p, lane, t) => gainDb(p, lane) + levelAt(p, lane, t);
+  /** Уровень дорожки у куска k: число, массив ключевых кадров или null (0 дБ, без ключей). */
+  function setLevel(edl, k, lane, value) {
+    const e = clone(edl), p = e[k];
+    if (!p) return edl;
+    const lvl = { ...(p.lvl || {}) };
+    if (Array.isArray(value)) value = value.map(([t, db]) => [r3(t), r1(db)]).sort((a, b) => a[0] - b[0]);
+    else if (value != null) value = r1(value);
+    if (value == null || (!Array.isArray(value) && Math.abs(value) < 0.05) || (Array.isArray(value) && !value.length)) delete lvl[lane];
+    else lvl[lane] = value;
+    if (Object.keys(lvl).length) p.lvl = lvl; else delete p.lvl;
+    return e;
+  }
+  /** Громкость дорожки lane (дБ) у выбранных кусков: vol = { voice: −6, x1: +3, 's0.1': −10 }. 0 — убрать. */
+  function setVol(edl, ks, lane, db) {
+    const e = clone(edl);
+    for (const k of ks) {
+      const p = e[k];
+      if (!p) continue;
+      const vol = { ...(p.vol || {}) };
+      if (!db || Math.abs(db) < 0.05) delete vol[lane]; else vol[lane] = Math.round(db * 10) / 10;
+      if (Object.keys(vol).length) p.vol = vol; else delete p.vol;
+    }
     return e;
   }
   /* Ручная правка поверх нового автомонтажа: что человек убрал — убираем, что вернул — возвращаем.
@@ -164,9 +210,35 @@ const Edit = (() => {
     for (const p of e) {
       const mid = (p.in + p.out) / 2;
       const m = manual.find((q) => q.clip === p.clip && q.in <= mid && q.out >= mid);
-      if (m) for (const [k, v] of Object.entries(m)) if (!['clip', 'in', 'out'].includes(k)) p[k] = v;
+      if (m) for (const [k, v] of Object.entries(m)) {
+        if (!['clip', 'in', 'out'].includes(k) && (k !== 'audio' || Math.abs(p.in - m.in) < 0.005)) p[k] = v;
+      }
     }
     return e.filter((p) => p.out - p.in >= FRAME);
+  }
+
+  /** A sound cut belongs to the incoming piece. Its shift is relative to the picture cut. */
+  function audioLayout(video, available) {
+    const audio = video.map((p) => ({ ...p, origin: p.t - p.in, videoT: p.t, fade: null }));
+    for (let k = 1; k < video.length; k++) {
+      const right = video[k], left = video[k - 1], a = audio[k - 1], b = audio[k];
+      const edge = right.audio;
+      const min = Math.max(a.t + Math.min(FRAME, left.out - left.in), right.t - right.in);
+      const max = Math.min(right.t + Math.max(0, right.out - right.in - FRAME), right.t + srcDur(left.clip) - left.out);
+      const g = Math.min(Math.max(right.t + (edge?.shift || 0), Math.min(min, right.t)), Math.max(max, right.t));
+      a.out = g - a.origin;
+      b.in = g - b.origin;
+      b.t = g;
+    }
+    for (let k = 1; k < audio.length; k++) {
+      const a = audio[k - 1], b = audio[k], edge = video[k].audio;
+      if (!edge || !(edge.before || edge.after)) continue;
+      const out = available(a.clip, a.out), into = available(b.clip, b.in);
+      const before = Math.min(edge.before || 0, Math.max(0, (b.t - a.t) / 2), into.before, out.before);
+      const after = Math.min(edge.after || 0, Math.max(0, (b.out - b.in) / 2), out.after, into.after);
+      if (before + after > 0.001) b.fade = { start: b.t - before, end: b.t + after, before, after };
+    }
+    return audio;
   }
   /** Индекс куска и время исходника в момент таймлайна g. */
   function at(edl, g) {
@@ -208,7 +280,7 @@ const Edit = (() => {
 
   return {
     FPS, FRAME, MIN, snapF, setSourceDurations, split, rippleDelete, trimIn, trimOut, roll, slip, slide,
-    extract, removeSource, insertSource, joinCut, setAttr, rebase, at, starts, push, back, forward, clearHistory,
+    extract, removeSource, insertSource, joinCut, setAttr, setVol, setLevel, levelAt, gainDb, dbAt, rebase, audioLayout, at, starts, push, back, forward, clearHistory,
     canUndo: () => undo.length > 0, canRedo: () => redo.length > 0,
   };
 })();
@@ -222,6 +294,7 @@ const Keys = (() => {
     ['prev_edit', 'k_prev_edit'], ['next_edit', 'k_next_edit'], ['go_start', 'k_go_start'], ['go_end', 'k_go_end'],
     ['tool_select', 'k_tool_select'], ['tool_razor', 'k_tool_razor'], ['tool_ripple', 'k_tool_ripple'],
     ['tool_roll', 'k_tool_roll'], ['tool_slip', 'k_tool_slip'],
+    ['audio_fade', 'k_audio_fade'], ['audio_gain', 'k_audio_gain'], ['linked_selection', 'k_linked_selection'],
     ['tool_hand', 'k_tool_hand'], ['snap', 'k_snap'], ['zoom_panel', 'k_zoom_panel'],
     ['label_1', 'k_label_1'], ['label_2', 'k_label_2'], ['label_3', 'k_label_3'], ['label_4', 'k_label_4'], ['label_5', 'k_label_5'], ['label_6', 'k_label_6'], ['label_clear', 'k_label_clear'],
     ['split', 'k_split'], ['ripple_delete', 'k_ripple_delete'], ['trim_start', 'k_trim_start'], ['trim_end', 'k_trim_end'],
@@ -237,6 +310,7 @@ const Keys = (() => {
       frame_back: ['ArrowLeft'], frame_fwd: ['ArrowRight'], frames_back: ['Shift+ArrowLeft'], frames_fwd: ['Shift+ArrowRight'],
       prev_edit: ['ArrowUp'], next_edit: ['ArrowDown'], go_start: ['Home'], go_end: ['End'],
       tool_select: ['V'], tool_razor: ['C'], tool_ripple: ['B'], tool_roll: ['N'], tool_slip: ['Y'],
+      audio_fade: ['Ctrl+Shift+D'], audio_gain: ['G'], linked_selection: ['Ctrl+L'],
       tool_hand: ['H'], snap: ['S'], zoom_panel: ['Shift+T'], label_1: ['Alt+1'], label_2: ['Alt+2'], label_3: ['Alt+3'], label_4: ['Alt+4'], label_5: ['Alt+5'], label_6: ['Alt+6'], label_clear: ['Alt+0'],
       split: ['Ctrl+K'], ripple_delete: ['Shift+Delete', 'Delete', 'Backspace'], trim_start: ['Q'], trim_end: ['W'],
       mark_in: ['I'], mark_out: ['O'], clear_marks: ['Ctrl+Shift+X'], extract: ["'"], reanalyze: ['Alt+R'],
@@ -250,6 +324,7 @@ const Keys = (() => {
       frame_back: ['ArrowLeft'], frame_fwd: ['ArrowRight'], frames_back: ['Shift+ArrowLeft'], frames_fwd: ['Shift+ArrowRight'],
       prev_edit: ['ArrowUp'], next_edit: ['ArrowDown'], go_start: ['Home'], go_end: ['End'],
       tool_select: ['A'], tool_razor: ['B'], tool_ripple: ['T'], tool_roll: ['U'], tool_slip: ['S'],
+      audio_fade: ['Ctrl+Shift+D'], audio_gain: ['Shift+G'], linked_selection: ['Ctrl+L'],
       tool_hand: ['H'], snap: ['N'], zoom_panel: ['Shift+T'], label_1: ['Alt+1'], label_2: ['Alt+2'], label_3: ['Alt+3'], label_4: ['Alt+4'], label_5: ['Alt+5'], label_6: ['Alt+6'], label_clear: ['Alt+0'],
       split: ['Ctrl+B', 'Ctrl+\\'], ripple_delete: ['Shift+Delete', 'Delete', 'Backspace'], trim_start: ['Shift+['], trim_end: ['Shift+]'],
       mark_in: ['I'], mark_out: ['O'], clear_marks: ['Alt+X'], extract: ['Shift+Backspace'], reanalyze: ['Alt+R'],

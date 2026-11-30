@@ -11,7 +11,7 @@ const Mock = (() => {
   const CLIPS = 14;
   for (let c = 0; c < CLIPS; c++) {
     const dur = 900 + rnd() * 600;
-    clips.push({ name: `C${String(c + 1).padStart(4, '0')}.MP4`, duration: dur, sync: { ok: c !== 9 }, ready: c < 3, sepAudio: true, direct: true, lightReady: c < 2 });
+    clips.push({ name: `C${String(c + 1).padStart(4, '0')}.MP4`, duration: dur, sync: { ok: c !== 9 }, ready: c < 3, sepAudio: true, direct: true, lightReady: c < 2, streams: c % 3 === 0 ? [1] : [] });
     let tt = 2 + rnd() * 3;
     while (tt < dur - 8) {
       const n = 3 + Math.floor(rnd() * 12);
@@ -28,7 +28,7 @@ const Mock = (() => {
       tt += len + 0.2 + rnd() * 2.5;
     }
   }
-  const analysis = { clips, mics: ['ZOOM0001.WAV'], phrases, screens: [{ name: 'OBS screen.mp4', duration: 15000, sync: { ok: true }, direct: true }] };
+  const analysis = { clips, mics: ['ZOOM0001.WAV'], phrases, screens: [{ name: 'OBS screen.mp4', duration: 15000, sync: { ok: true }, direct: true, track: 0, streams: [1] }] };
 
   function plan(settings, overrides, wo) {
     const st = {};
@@ -42,7 +42,7 @@ const Mock = (() => {
       if (kind === 'main' && last && last.kind === 'main' && last.clip === p.clip && ins - last.out < maxP - keep) {
         tt += out - last.out; last.out = out; last.phrases.push(p.id); return;
       }
-      tl.push({ clip: p.clip, in: +ins.toFixed(3), out: +out.toFixed(3), t: +tt.toFixed(3), kind, phrases: [p.id], scr: [0, +ins.toFixed(3)] });
+      tl.push({ clip: p.clip, in: +ins.toFixed(3), out: +out.toFixed(3), t: +tt.toFixed(3), kind, phrases: [p.id], scr: [[0, +ins.toFixed(3)]] });
       tt += out - ins;
     };
     for (const p of phrases) if (st[p.id] === 'main') push(p, 'main');
@@ -63,8 +63,9 @@ const Mock = (() => {
   const settings = { remove_silence: true, max_pause: 0.5, keep_pause: 0.3, pause_place: 'tail', pre_roll: 0.05, cut_breaths: true, breath_sens: 0.6, pause: 0.2, equalize: true, pause_place: 'auto', show_screen: true, preview_quality: 'original', cut_profanity: true, cut_fillers: true, cut_words: ['блин*'], smart_takes: true, volume: 0.8, ui_zoom: 1, drop_bad_takes: true, keep_alternates: true,
     prefer_take: 'last', camera_audio: 'muted', keep_silent_clips: true, language: 'ru', theme: 'system', ui_lang: 'ru' };
   const api = {
-    init: async () => ({ settings, version: '1.0.0', model: 'VoiceType', modelState: 'ready', files: clips.map((c, i) => ({ id: String(i), name: c.name, kind: 'video', duration: c.duration, info: '3840×2160 · 25 к/с', path: 'E:\\' + c.name })).concat([{ id: 'm', name: 'ZOOM0001.WAV', kind: 'audio', duration: 15000, info: '48 кГц · стерео', path: 'E:\\ZOOM0001.WAV' }]) }),
-    save_settings: async () => true, set_lang: async () => true, remove_file: async () => true, set_kind: async () => true,
+    init: async () => ({ settings, version: '1.0.0', model: 'VoiceType', modelState: 'ready', files: clips.map((c, i) => ({ id: String(i), name: c.name, kind: 'video', duration: c.duration, info: '3840×2160 · 25 к/с', path: 'E:\\' + c.name, streams: c.streams.length ? 2 : 1, voice: 0, levels: c.streams.length ? [[-30, -4], [-51, -22]] : [] })).concat([{ id: 'm', name: 'ZOOM0001.WAV', kind: 'audio', duration: 15000, info: '48 кГц · стерео', path: 'E:\\ZOOM0001.WAV' }]) }),
+    save_settings: async () => true, set_lang: async () => true, remove_file: async () => true, set_kind: async () => true, set_voice: async () => true, stream_waves: async () => ({}),
+    recent_projects: async () => [],
     pick_files: async () => ({ added: [], errors: [] }), cancel: async () => true, export: async () => null, reveal: async () => true,
     win_drag: async () => null, win_resize: async () => null, win_toggle_max: async () => false, win_min: async () => null,
     win_close: async () => null, take_dropped: async () => ({ added: [], errors: [] }), open_folder: async () => true,

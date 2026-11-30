@@ -31,7 +31,7 @@
   --tl-label: rgba(55, 53, 47, 0.85);
   --trk-video: #7aa7d6; --trk-video-sel: #3f7fc4;
   --trk-audio: #7fbf95; --trk-audio-sel: #3f9a62; --trk-wave: rgba(20, 60, 35, 0.55);
-  --trk-extra: #b49ad6; --trk-cam: #b9c7b9; --trk-lane: rgba(55, 53, 47, 0.035); --trk-snap: #2383e2; --lab-1: #e5484d; --lab-2: #f08c3a; --lab-3: #e5c33b; --lab-4: #4fae69; --lab-5: #3e8ee8; --lab-6: #9a6ad6; --trk-label: rgba(20, 20, 20, 0.85);
+  --trk-extra: #b49ad6; --trk-gain: #c99a06; --trk-cam: #b9c7b9; --trk-lane: rgba(55, 53, 47, 0.035); --trk-snap: #2383e2; --lab-1: #e5484d; --lab-2: #f08c3a; --lab-3: #e5c33b; --lab-4: #4fae69; --lab-5: #3e8ee8; --lab-6: #9a6ad6; --trk-label: rgba(20, 20, 20, 0.85);
   color-scheme: light;
 }
 :root[data-theme="dark"] {
@@ -63,7 +63,7 @@
   --tl-label: rgba(255, 255, 255, 0.86);
   --trk-video: #3b6b9a; --trk-video-sel: #5c93cc;
   --trk-audio: #2f6b47; --trk-audio-sel: #44925f; --trk-wave: rgba(190, 255, 210, 0.6);
-  --trk-extra: #5f4a86; --trk-cam: #3d4a40; --trk-lane: rgba(255, 255, 255, 0.025); --trk-snap: #4aa3ff; --lab-1: #b8393e; --lab-2: #c06a24; --lab-3: #b3962a; --lab-4: #3b8a52; --lab-5: #2f6fb8; --lab-6: #7650ab; --trk-label: rgba(255, 255, 255, 0.9);
+  --trk-extra: #5f4a86; --trk-gain: #f2c94c; --trk-cam: #3d4a40; --trk-lane: rgba(255, 255, 255, 0.025); --trk-snap: #4aa3ff; --lab-1: #b8393e; --lab-2: #c06a24; --lab-3: #b3962a; --lab-4: #3b8a52; --lab-5: #2f6fb8; --lab-6: #7650ab; --trk-label: rgba(255, 255, 255, 0.9);
   color-scheme: dark;
 }
 
@@ -788,3 +788,42 @@ kbd {
 .learn-more summary { cursor: pointer; font-size: 12px; color: var(--text-2); margin-top: 4px; }
 .learn-more li { font-size: 12px; color: var(--text-2); margin: 2px 0; }
 .learn-report > .btn { align-self: flex-start; margin-top: 6px; }
+.sync-dialog {
+  width: min(720px, 92vw);
+  max-height: 92vh;
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  overflow: auto;
+}
+.sync-dialog::backdrop { background: #0009; }
+.sync-dialog h2 { margin: 0; font-size: 18px; }
+.sync-dialog video { display: block; width: 100%; max-height: 36vh; margin-top: 8px; background: #111; }
+.sync-dialog label { font-size: 13px; }
+.sync-dialog canvas { display: block; width: 100%; height: 40px; background: #18212d; border-radius: 4px; }
+.sync-dialog canvas:last-child { margin-bottom: 4px; }
+.sync-dialog #syncDialogMic { cursor: ew-resize; touch-action: none; }
+.sync-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 7px 0; }
+.sync-row input { width: 100px; }
+
+/* ---------- усиление звука (G), как окно Audio Gain в Premiere ---------- */
+.gain-dialog {
+  border: 0; border-radius: 10px; padding: 18px 20px 16px; width: 400px; background: var(--bg-menu); color: var(--text);
+  box-shadow: var(--menu-shadow); font-size: 14px;
+}
+.gain-dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+.gain-title { font-weight: 600; font-size: 16px; }
+.gain-sub { font-size: 12px; margin: 2px 0 12px; color: var(--text-2); }
+.gain-opt { display: grid; grid-template-columns: 18px minmax(0, 1fr) 72px 22px; align-items: center; gap: 8px; padding: 5px 0; cursor: pointer; }
+.gain-opt.off { opacity: 0.45; cursor: default; }
+.gain-opt input[type="radio"] { accent-color: var(--blue); margin: 0; }
+.gain-num {
+  height: 28px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text);
+  padding: 0 8px; text-align: right; font: inherit; font-variant-numeric: tabular-nums;
+}
+.gain-num:focus { outline: 2px solid var(--blue); outline-offset: -1px; }
+.gain-peak { font-size: 12px; margin-top: 8px; color: var(--text-2); }
+.gain-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.voice-tag { margin-left: 6px; }

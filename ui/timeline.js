@@ -17,7 +17,7 @@ function createTimeline(o) {
   function readColors() {
     colors = {
       video: css('--trk-video'), videoSel: css('--trk-video-sel'), audio: css('--trk-audio'), audioSel: css('--trk-audio-sel'),
-      wave: css('--trk-wave'), extra: css('--trk-extra'), cam: css('--trk-cam'),
+      wave: css('--trk-wave'), extra: css('--trk-extra'), cam: css('--trk-cam'), gain: css('--trk-gain'),
       text: css('--text'), text3: css('--text-3'), border: css('--border'), head: css('--blue'),
       bg2: css('--bg-menu'), lane: css('--trk-lane'), headBg: css('--bg-side'), label: css('--trk-label'),
       mark: css('--blue-soft'), red: css('--c-red'), snap: css('--trk-snap'),
@@ -79,6 +79,55 @@ function createTimeline(o) {
     c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r);
     c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
   }
+  /* ---------- линия громкости (rubber band) как в Premiere ----------
+     Шкала как у Premiere: верх — +6 дБ, 0 дБ — на четверти высоты сверху, вниз — тише (по амплитуде). */
+  const MIN_DB = -60;
+  const posOfDb = (db) => (db >= 0 ? 0.75 + 0.25 * Math.min(db, 6) / 6 : 0.75 * Math.sqrt(Math.pow(10, Math.max(db, MIN_DB) / 20)));
+  const dbOfPos = (pos) => (pos >= 0.75 ? Math.min(6, (pos - 0.75) / 0.25 * 6)
+    : Math.max(MIN_DB, 20 * Math.log10(Math.max(1e-6, Math.pow(Math.max(pos, 0) / 0.75, 2)))));
+  const bandY = (row, db) => row.y + 3 + (1 - posOfDb(db)) * (row.h - 6);
+  const dbOfY = (row, y) => Math.round(dbOfPos(1 - (y - row.y - 3) / (row.h - 6)) * 10) / 10;
+  const keysOf = (it, lane) => { const v = it.lvl && it.lvl[lane]; return Array.isArray(v) ? v : null; };
+  const xOfSrc = (it, t) => xOf(it.t + (t - it.in));
+  function drawBand(it, row, x0, x1, cx0, cx1, i) {
+    const lane = row.lane, keys = keysOf(it, lane);
+    ctx.save(); ctx.beginPath(); ctx.rect(cx0, row.y, cx1 - cx0, row.h); ctx.clip();
+    ctx.strokeStyle = colors.gain || '#f2c94c'; ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(x0, bandY(row, o.levelAt(it, lane, it.in)));
+    for (const [t, db] of keys || []) if (t > it.in && t < it.out) ctx.lineTo(xOfSrc(it, t), bandY(row, db));
+    ctx.lineTo(x1, bandY(row, o.levelAt(it, lane, it.out)));
+    ctx.stroke();
+    const sk = o.selectedKey?.();
+    for (let j = 0; keys && j < keys.length; j++) {
+      const [t, db] = keys[j];
+      if (t < it.in - 1e-3 || t > it.out + 1e-3) continue;
+      const x = xOfSrc(it, t), y = bandY(row, db);
+      const on = sk && sk.k === i && sk.lane === lane && sk.j === j;
+      ctx.fillStyle = on ? '#fff' : (colors.gain || '#f2c94c');
+      ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x + 4, y); ctx.lineTo(x, y + 4); ctx.lineTo(x - 4, y); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  /** Попадание в линию громкости или в её ключевой кадр. */
+  function bandHit(row, list, x, y) {
+    if (row.kind !== 'audio' || !row.lane || row.cam || !o.dbAt) return null;
+    const i = indexAt(list, tOf(x));
+    if (i < 0) return null;
+    const it = list[i];
+    if (row.track != null && !(it.scr || []).some((e) => o.trackOf(e[0]) === row.track)) return null;
+    const keys = keysOf(it, row.lane) || [];
+    for (let j = 0; j < keys.length; j++) {
+      const [t, db] = keys[j];
+      if (t < it.in - 1e-3 || t > it.out + 1e-3) continue;
+      if (Math.abs(xOfSrc(it, t) - x) <= 5 && Math.abs(bandY(row, db) - y) <= 5) return { k: i, lane: row.lane, j, t, row };
+    }
+    const t = it.in + (tOf(x) - it.t);
+    if (Math.abs(bandY(row, o.levelAt(it, row.lane, t)) - y) <= 4) return { k: i, lane: row.lane, j: null, t, row };
+    return null;
+  }
   function drawClips(list, row, sel) {
     const from = lowerBound(list, view0);
     const p = pps();
@@ -89,16 +138,24 @@ function createTimeline(o) {
       const x0 = xOf(it.t), x1 = xOf(it.t + durOf(it));
       if (x0 > W) break;
       if (x1 < HEAD) continue;
-      let segIn = it.in, label = '';
+      let segIn = it.in, label = '', wave = null;
       if (row.track != null) {   // дополнительная дорожка: тот же кусок с записи экрана / второй камеры
         const s = (it.scr || []).find((e) => o.trackOf(e[0]) === row.track);
         if (!s) continue;
+        if (row.stream != null) {   // звук компьютера из записи экрана
+          if (!o.screenHasStream?.(s[0], row.stream)) continue;
+          wave = o.streamWave?.(`s${s[0]}_${row.stream}`);
+        }
         segIn = s[1];
         label = o.screenName(s[0]);
-      }
+      } else if (row.stream != null) {   // ещё один звуковой поток основного видео
+        if (!o.clipHasStream?.(it.clip, row.stream)) continue;
+        wave = o.streamWave?.(`c${it.clip}_${row.stream}`);
+      } else if (isAudio && !row.cam) wave = o.wave(it.clip);
       if (x1 - x0 < 1.5 && Math.floor(x0) === lastX) continue;
       lastX = Math.floor(x0);
-      const selected = sel.has(i) && row.track == null;
+      const lane = o.clipLane?.();
+      const selected = sel.has(i) && row.track == null && (!lane || lane === row.kind) && !row.cam;
       const cx0 = Math.max(x0, HEAD), cx1 = Math.min(x1, W);
       const w = Math.max(1, cx1 - cx0 - (x1 - x0 > 4 ? 1 : 0));
       ctx.fillStyle = row.track != null ? colors.extra
@@ -106,10 +163,12 @@ function createTimeline(o) {
       if (it.lab && row.track == null && !row.cam) ctx.fillStyle = colors.labs[it.lab - 1] || ctx.fillStyle;
       if (w > 6) { roundRect(ctx, cx0, row.y, w, row.h, 3); ctx.fill(); } else ctx.fillRect(cx0, row.y, w, row.h);
       if (selected && w > 3) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; roundRect(ctx, cx0 + 0.75, row.y + 0.75, w - 1.5, row.h - 1.5, 3); ctx.stroke(); }
-      if (isAudio && !row.cam && w > 3) {      // волна звука микрофона
-        const wave = o.wave(it.clip);
+      const band = isAudio && row.lane && o.dbAt;
+      const db = band ? (o.gainOf?.(it, row.lane) || 0) : 0;
+      if (isAudio && w > 3) {      // волна звука: громче/тише клип — выше/ниже волна, как в Premiere
         if (wave) {
-          const fps = o.waveFps || 200, mid = row.y + row.h / 2, amp = row.h / 2 - 2;
+          const fps = o.waveFps || 200, mid = row.y + row.h / 2, base = row.h / 2 - 2;
+          const ampAt = (x) => base * (band ? Math.min(2, Math.pow(10, o.dbAt(it, row.lane, it.in + (x - x0) / p) / 20)) : 1);
           const step = w > 1500 ? 1 : 0.5, n = wave.length;
           const xs = [], ys = [];
           for (let x = cx0; x <= cx1; x += step) {
@@ -124,7 +183,7 @@ function createTimeline(o) {
               const stride = Math.max(1, Math.floor((ib - ia) / 48));
               for (let i = ia; i < ib; i += stride) if (wave[i] > v) v = wave[i];
             }
-            xs.push(x); ys.push(Math.max(0.4, (v / 255) * amp));
+            xs.push(x); ys.push(Math.max(0.4, Math.min(row.h / 2 - 1, (v / 255) * ampAt(x))));
           }
           ctx.save(); ctx.beginPath(); ctx.rect(cx0, row.y, w, row.h); ctx.clip();
           ctx.fillStyle = colors.wave;
@@ -135,6 +194,19 @@ function createTimeline(o) {
           ctx.closePath(); ctx.fill();
           ctx.fillRect(cx0, mid - 0.25, w, 0.5);
           ctx.restore();
+        }
+        if (band && w > 6 && !row.cam) drawBand(it, row, x0, x1, cx0, cx1, i);
+        if (db) {   // усиление клипа (Audio Gain) — подписью в углу
+          if (w > 34 && row.h >= 18) {
+            const txt = (db > 0 ? '+' : '−') + Math.abs(db).toFixed(Math.abs(db) % 1 ? 1 : 0) + ' ' + (o.dbWord || 'dB');
+            ctx.font = '600 10px ui-sans-serif, "Segoe UI", sans-serif';
+            const tw = ctx.measureText(txt).width + 8;
+            if (w > tw + 6) {
+              const ty = row.y + row.h - 14;
+              ctx.fillStyle = 'rgba(0,0,0,.5)'; roundRect(ctx, cx0 + 3, ty, tw, 12, 3); ctx.fill();
+              ctx.fillStyle = '#fff'; ctx.fillText(txt, cx0 + 7, ty + 6.5);
+            }
+          }
         }
       }
       if (!isAudio && row.track == null && it.z && w > 26) {
@@ -190,7 +262,12 @@ function createTimeline(o) {
       }
     }
     ctx.stroke();
-    for (const row of rows) drawClips(list, row, sel);
+    for (const row of rows) {
+      const isMainAudio = row.id === 'A1' && o.audioItems;
+      const pieces = isMainAudio ? o.audioItems(preview) : list;
+      drawClips(pieces, row, sel);
+      if (isMainAudio) drawFades(pieces, row);
+    }
     // ромбики на склейках, где что-то вырезано
     const v1 = rows.find((r) => r.id === 'V1');
     if (v1 && !preview) {
@@ -204,9 +281,9 @@ function createTimeline(o) {
       }
     }
     // выделенная склейка — как в Premiere: подсвечена сама точка склейки с обеих сторон
-    const selT = o.selectedCut ? o.selectedCut() : null;
-    if (selT != null && !drag) {
-      const x = xOf(selT), lk = rows.filter((r) => r.track == null && !r.cam);
+    const selectedEdit = o.selectedCut?.();
+    if (selectedEdit && !drag) {
+      const x = xOf(selectedEdit.time), lk = rows.filter((r) => r.track == null && !r.cam && (!selectedEdit.lane || r.kind === selectedEdit.lane));
       if (lk.length && x > HEAD - 20 && x < W + 20) {
         const y0 = lk[0].y, y1 = lk[lk.length - 1].y + lk[lk.length - 1].h;
         ctx.fillStyle = colors.red;
@@ -216,9 +293,9 @@ function createTimeline(o) {
       }
     }
     const hl = drag ? drag.hl : (hover && hover.t);
-    const side = drag ? (drag.mode === 'roll' ? 'roll' : drag.side) : (hover && hover.side);
+    const side = drag ? (['roll', 'separateRoll'].includes(drag.mode) ? 'roll' : drag.side) : (hover && hover.side);
     if (hl != null) {
-      const x = xOf(hl), lk = rows.filter((r) => r.track == null && !r.cam);
+      const x = xOf(hl), lk = rows.filter((r) => r.track == null && !r.cam && (!drag?.lane || r.kind === drag.lane));
       const y0 = lk.length ? lk[0].y : RULER, y1 = lk.length ? lk[lk.length - 1].y + lk[lk.length - 1].h : H;
       ctx.fillStyle = colors.red;
       ctx.globalAlpha = 0.16;
@@ -237,7 +314,7 @@ function createTimeline(o) {
       ctx.fillRect(x, y, w, h); ctx.strokeRect(x + 0.5, y + 0.5, w, h);
     }
     if (drag && drag.label) {
-      const x = Math.round(xOf(drag.hl != null ? drag.hl : head));
+      const x = Math.round(xOf(drag.labelT ?? (drag.hl != null ? drag.hl : head)));
       ctx.font = '11px ui-sans-serif, "Segoe UI", sans-serif';
       const tw = ctx.measureText(drag.label).width + 10, lx = Math.min(x + 6, W - tw - 2);
       ctx.fillStyle = colors.bg2; ctx.fillRect(lx, RULER + 2, tw, 18);
@@ -344,6 +421,29 @@ function createTimeline(o) {
 
   /* ---------- попадание мышью ---------- */
   const rowAt = (y) => rows.find((r) => y >= r.y && y <= r.y + r.h) || null;
+  function fadePixels(piece) {
+    const middle = xOf(piece.t);
+    return [Math.min(xOf(piece.fade.start), middle - 5), Math.max(xOf(piece.fade.end), middle + 5)];
+  }
+  function drawFades(list, row) {
+    const from = Math.max(1, lowerBound(list, view0) - 1);
+    for (let k = from; k < list.length; k++) {
+      const piece = list[k];
+      if (xOf(piece.t) > W && (!piece.fade || xOf(piece.fade.start) > W)) break;
+      if (!piece.fade) continue;
+      const [a, b] = fadePixels(piece), left = Math.max(HEAD, a), right = Math.min(W, b);
+      if (right <= left) continue;
+      const top = row.y + 2, bottom = top + Math.min(13, row.h - 4);
+      ctx.fillStyle = '#385c81';
+      ctx.fillRect(left, top, right - left, bottom - top);
+      ctx.strokeStyle = '#e2efff'; ctx.lineWidth = 1;
+      ctx.strokeRect(left + 0.5, top + 0.5, right - left - 1, bottom - top - 1);
+      ctx.beginPath();
+      ctx.moveTo(left + 2, bottom - 2); ctx.lineTo(right - 2, top + 2);
+      ctx.moveTo(left + 2, top + 2); ctx.lineTo(right - 2, bottom - 2);
+      ctx.stroke();
+    }
+  }
   function hit(e) {
     const r = cv.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top, t = tOf(x);
@@ -352,11 +452,25 @@ function createTimeline(o) {
     const row = rowAt(y);
     if (!row) return { zone: 'empty', x, y, t };
     const linked = row.track == null;
-    const i = indexAt(items, t);
+    const list = row.id === 'A1' && o.audioItems ? o.audioItems() : items;
+    const i = indexAt(list, t);
+    let fade = null;
+    if (row.id === 'A1' && y - row.y <= 16) {
+      for (let k = Math.max(1, lowerBound(list, tOf(x - 8)) - 1); k < list.length; k++) {
+        const piece = list[k];
+        if (xOf(piece.t) > x + 8 && (!piece.fade || xOf(piece.fade.start) > x + 8)) break;
+        if (!piece.fade) continue;
+        const [a, b] = fadePixels(piece);
+        if (x < a - 4 || x > b + 4) continue;
+        const side = Math.abs(x - a) <= 5 ? 'before' : Math.abs(x - b) <= 5 ? 'after' : null;
+        fade = { k: k - 1, side, value: side ? piece.fade[side] : 0 };
+        break;
+      }
+    }
     let edge = null, best = EDGE + 1;
-    const from = Math.max(0, lowerBound(items, tOf(x - EDGE)) - 1);
-    for (let k = from; k < items.length; k++) {
-      const it = items[k];
+    const from = Math.max(0, lowerBound(list, tOf(x - EDGE)) - 1);
+    for (let k = from; k < list.length; k++) {
+      const it = list[k];
       const xa = xOf(it.t), xb = xOf(it.t + durOf(it));
       if (xa > x + EDGE) break;
       const da = Math.abs(x - xa), db = Math.abs(x - xb);
@@ -366,9 +480,12 @@ function createTimeline(o) {
     if (edge) {   // на самой склейке: левее — конец левого куска, правее — начало правого
       const xe = xOf(edge.t);
       if (edge.side === 'in' && x < xe && edge.k > 0) edge = { k: edge.k - 1, side: 'out', t: edge.t };
-      else if (edge.side === 'out' && x > xe && edge.k + 1 < items.length) edge = { k: edge.k + 1, side: 'in', t: edge.t };
+      else if (edge.side === 'out' && x > xe && edge.k + 1 < list.length) edge = { k: edge.k + 1, side: 'in', t: edge.t };
     }
-    return { zone: 'track', row, linked, i, edge: best <= EDGE ? edge : null, x, y, t };
+    const cut = edge && best <= EDGE ? (edge.side === 'in' ? edge.k - 1 : edge.k) : null;
+    const bandAt = !fade && ['select', 'pen'].includes(tool()) ? bandHit(row, list, x, y) : null;
+    return { zone: 'track', row, linked, i, edge: best <= EDGE ? edge : null,
+      cut: cut != null && cut >= 0 && cut + 1 < items.length ? cut : null, fade, x, y, t, band: bandAt, ctrl: e.ctrlKey || e.metaKey };
   }
   const tool = () => o.tool();
   /* Курсоры как в Premiere: у каждого инструмента свой значок; у края клипа — скобка
@@ -390,9 +507,13 @@ function createTimeline(o) {
       + `<path d='M3 12H7M5 10L3 12L5 14M21 12H17M19 10L21 12L19 14' ${OUT}/><path d='M3 12H7M5 10L3 12L5 14M21 12H17M19 10L21 12L19 14' stroke='#e5484d' stroke-width='1.6' fill='none' stroke-linecap='round'/>`, 12, 12, 'col-resize'),
     razor: svgCur(`<g transform='rotate(-40 12 12)'><rect x='4' y='9' width='16' height='6' rx='1' fill='#fff' stroke='#111' stroke-width='1.2'/><path d='M8 12H16' stroke='#111' stroke-width='1.4'/></g>`
       + `<path d='M3 21L6 18' stroke='#111' stroke-width='1.6'/>`, 3, 21, 'crosshair'),
+    pen: svgCur(`<path d='M4 20L6 14L15 5L19 9L10 18Z' ${OUT}/><path d='M4 20L6 14L15 5L19 9L10 18Z' stroke='#111' stroke-width='1.5' fill='#fff'/>`
+      + `<path d='M17 15V21M14 18H20' ${OUT}/><path d='M17 15V21M14 18H20' stroke='#111' stroke-width='1.6'/>`, 4, 20, 'copy'),
     slip: svgCur(`<path d='M5 6V18M19 6V18M8 12H16M10 10L8 12L10 14M14 10L16 12L14 14' ${OUT}/><path d='M5 6V18M19 6V18M8 12H16M10 10L8 12L10 14M14 10L16 12L14 14' stroke='#111' stroke-width='1.6' fill='none' stroke-linecap='round'/>`, 12, 12, 'ew-resize'),
   };
   function cursorFor(h) {
+    if (h.fade?.side) return 'ew-resize';
+    if (h.band && !(h.edge && h.linked)) return h.band.j != null ? 'move' : h.ctrl ? CUR.pen : 'ns-resize';
     if (!h || h.zone === 'head' || h.zone === 'empty') return tool() === 'razor' ? CUR.razor : 'default';
     if (h.zone === 'ruler') return 'col-resize';
     const tl = tool();
@@ -452,6 +573,7 @@ function createTimeline(o) {
       return;
     }
     if (h.zone !== 'track') { if (h.zone === 'empty') o.onSelect(-1, false); return; }
+    o.onRow?.(h.row);
     const tl = tool();
     if (tl === 'hand') {
       drag = { mode: 'hand', x0: e.clientX, v0: view0 };
@@ -469,6 +591,44 @@ function createTimeline(o) {
       if (c) { activeCut = c; o.onCutClick(c, e); request(); return; }
     }
     if (o.onPointerStart) o.onPointerStart();
+    const primary = h.row.id === 'A1' || h.row.id === 'V1';
+    const separate = primary && ((o.linkedSelection?.() === false) !== e.altKey);
+    if (h.fade && ['select', 'roll', 'ripple'].includes(tl)) {
+      o.onSelectCut(h.fade.k, 'audio');
+      if (h.fade.side) {
+        drag = { mode: 'fade', k: h.fade.k, side: h.fade.side, initial: h.fade.value, x0: e.clientX };
+        cv.setPointerCapture(e.pointerId);
+      }
+      request();
+      return;
+    }
+    if (primary && h.cut != null && ((tl === 'select' && (h.row.id === 'A1' || separate)) || (tl === 'roll' && separate))) {
+      const lane = h.row.kind;
+      o.onSelectCut(h.cut, lane);
+      if (tl === 'roll') {
+        drag = { mode: 'separateRoll', lane, k: h.cut, t0: h.edge.t, x0: e.clientX, hl: h.edge.t };
+        cv.setPointerCapture(e.pointerId);
+      }
+      request();
+      return;
+    }
+    if (h.band && !(h.edge && h.linked)) {   // линия громкости: тянуть, Ctrl+клик — ключевой кадр
+      const b = h.band, list = b.row.id === 'A1' && o.audioItems ? o.audioItems() : items, it = list[b.k];
+      let keys = keysOf(it, b.lane), j = b.j;
+      const token = {};
+      if ((e.ctrlKey || e.metaKey) && j == null) {
+        keys = [...(keys || []).map((q) => [...q]), [b.t, o.levelAt(it, b.lane, b.t)]].sort((p, q) => p[0] - q[0]);
+        j = keys.findIndex((q) => q[0] === b.t);
+        o.onLevel(b.k, b.lane, keys, token);
+      }
+      o.onKeySelect?.(j != null ? { k: b.k, lane: b.lane, j } : null);
+      drag = { mode: 'band', k: b.k, lane: b.lane, row: b.row, it, j, keys0: keys && keys.map((q) => [...q]),
+               t0: b.t, x0: e.clientX, token, level0: o.levelAt(it, b.lane, b.t), moved: false, fine: e.ctrlKey || e.metaKey, start: e.clientY - cv.getBoundingClientRect().top };
+      cv.setPointerCapture(e.pointerId);
+      request();
+      return;
+    }
+    o.onKeySelect?.(null);
     if (tl === 'razor') {
       if (h.i >= 0 && h.linked) {
         let tt = h.t;
@@ -501,15 +661,20 @@ function createTimeline(o) {
       request();
       return;
     }
-    if (onClip && !(o.selection().has(h.i) && add)) o.onSelect(h.i, add);
-    else if (!onClip) o.onSelect(-1, false);
     if (onClip && tl === 'select') {
-      drag = { mode: 'move', k: h.i, x0: e.clientX, t0: items[h.i].t, hl: null, moved: false };
+      const selected = o.selection().has(h.i);
+      const lane = separate ? h.row.kind : null;
+      if (!selected) o.onSelect(h.i, add, lane);
+      // A click may select one lane. Dragging the clip body still moves the whole take.
+      drag = { mode: 'move', k: h.i, x0: e.clientX, t0: items[h.i].t, hl: null, moved: false,
+               selectOnRelease: selected && (!add || separate), add, lane };
       cv.setPointerCapture(e.pointerId);
-    }
+    } else if (onClip && !(o.selection().has(h.i) && add)) o.onSelect(h.i, add);
+    else if (!onClip) o.onSelect(-1, false);
     request();
   });
   cv.addEventListener('pointermove', (e) => {
+    if (drag?.mode === 'band') { moveBand(e); return; }
     const h = hit(e);
     hoverT = h.zone === 'track' || h.zone === 'ruler' ? h.t : null;
     if (marq) {
@@ -523,6 +688,7 @@ function createTimeline(o) {
       return;
     }
     if (drag && !drag.moved && drag.x0 != null && Math.abs(e.clientX - drag.x0) < 4) return;   // ещё не тянем — это клик
+    if (drag?.mode === 'move' && !drag.moved && o.clipLane?.()) o.onSelectSet(o.selection(), false);
     if (drag) drag.moved = true;
     if (drag) {
       if (drag.mode === 'hand') {
@@ -539,10 +705,19 @@ function createTimeline(o) {
         return;
       }
       snapAt = null;
-      let d = Math.round(((e.clientX - drag.x0) / pps()) * 25) / 25;   // по кадрам
+      const frame = drag.mode === 'fade' || drag.mode === 'separateRoll' ? o.frame() : 1 / 25;
+      let d = Math.round((e.clientX - drag.x0) / pps() / frame) * frame;
       let op = null;
       const it = items[drag.k];
-      if (drag.mode === 'trim' || drag.mode === 'roll') {
+      if (drag.mode === 'fade') {
+        op = { type: 'audioFadeLength', k: drag.k, side: drag.side, initial: drag.initial, d: d * (drag.side === 'before' ? -1 : 1) };
+        drag.label = `${Math.round(Math.max(0, drag.initial + op.d) / frame)} ${o.frameWord || 'fr'}`;
+      } else if (drag.mode === 'separateRoll') {
+        op = { type: drag.lane === 'audio' ? 'audioRoll' : 'videoRoll', k: drag.k, d };
+        drag.hl = drag.t0 + d;
+        drag.label = frames(d);
+        if (drag.lane === 'video') o.onEdgeFrame(it.clip, it.out + d);
+      } else if (drag.mode === 'trim' || drag.mode === 'roll') {
         const s = snapOn(e) ? snap(drag.t0 + d, drag.k) : null;
         snapAt = s;
         if (s != null) d = Math.round((s - drag.t0) * 25) / 25;
@@ -594,15 +769,50 @@ function createTimeline(o) {
     } else o.tip.classList.remove('on');
     request();
   });
+  function moveBand(e) {
+    const d = drag, row = d.row, it = d.it;
+    // Ctrl во время перетаскивания — точная подстройка (в 5 раз медленнее), как в Premiere
+    const raw = e.clientY - cv.getBoundingClientRect().top;
+    if (d.y0 == null) { d.y0 = d.base = d.start ?? raw; }
+    if (d.fine !== (e.ctrlKey || e.metaKey)) { d.base = d.lastY ?? d.base; d.y0 = raw; d.fine = e.ctrlKey || e.metaKey; }
+    const y = d.base + (raw - d.y0) * (d.fine ? 0.2 : 1);
+    d.lastY = y;
+    const clampDb = (v) => Math.round(Math.max(MIN_DB, Math.min(6, v)) * 10) / 10;
+    let value, shown;
+    if (d.j != null) {   // ключевой кадр: вверх-вниз — громкость, вбок — время (Shift — только громкость)
+      const keys = d.keys0.map((q) => [...q]), prev = keys[d.j - 1], next = keys[d.j + 1];
+      let t = e.shiftKey ? keys[d.j][0] : keys[d.j][0] + (e.clientX - d.x0) / pps();
+      t = Math.min(Math.max(t, prev ? prev[0] + 0.02 : it.in, it.in), next ? next[0] - 0.02 : it.out, it.out);
+      keys[d.j] = [t, clampDb(dbOfY(row, y))];
+      value = keys; shown = keys[d.j][1];
+    } else if (d.keys0) {   // отрезок между ключами: двигаются оба соседних ключа
+      const delta = dbOfY(row, y) - d.level0;
+      const keys = d.keys0.map((q) => [...q]);
+      let a = -1;
+      for (let j = 0; j < keys.length; j++) if (keys[j][0] <= d.t0) a = j;
+      for (const j of [a, a + 1]) if (keys[j]) keys[j][1] = clampDb(d.keys0[j][1] + delta);
+      value = keys; shown = clampDb(d.level0 + delta);
+    } else {             // без ключей — вся линия целиком
+      value = shown = clampDb(dbOfY(row, y));
+    }
+    d.moved = true;
+    d.label = (shown > 0 ? '+' : shown < 0 ? '−' : '') + Math.abs(shown).toFixed(1) + ' ' + (o.dbWord || 'dB');
+    d.labelT = it.t + ((d.j != null && Array.isArray(value) ? value[d.j][0] : d.t0) - it.in);
+    o.onLevel(d.k, d.lane, value, d.token);
+    request();
+  }
   const end = (e) => {
     if (marq) { marq = null; request(); return; }
     if (!drag) return;
+    if (drag.mode === 'band') { drag = null; o.onLevelEnd?.(); request(); return; }
     const d = drag;
     drag = null;
     preview = null;
     snapAt = null;
+    if (e.type === 'pointercancel') { if (o.onDragEnd) o.onDragEnd(); request(); return; }
     if (d.mode === 'hand') { cv.style.cursor = d.middle ? cursorFor(hit(e)) : 'grab'; request(); return; }
     if (d.mode === 'scrub') o.onScrubEnd(Math.min(Math.max(hit(e).t, 0), total));
+    else if (d.mode === 'move' && !d.moved && d.selectOnRelease) o.onSelect(d.k, d.add, d.lane);
     else if ((d.mode === 'trim' || d.mode === 'roll') && !d.moved) { if (o.onCutAt) o.onCutAt(d.cutT, e); }
     else if (d.op && d.moved) {
       const op = d.op, it = items[op.k];
@@ -618,7 +828,11 @@ function createTimeline(o) {
   cv.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     const h = hit(e);
-    if (h.zone === 'track' && h.i >= 0) o.onContext(items[h.i], e, h.i);
+    if (h.zone === 'track' && h.i >= 0) {
+      o.onRow?.(h.row);
+      if (h.band?.j != null) o.onKeySelect?.({ k: h.band.k, lane: h.band.lane, j: h.band.j });
+      o.onContext(items[h.i], e, h.i, h.row.id === 'A1' && !h.band ? (h.fade?.k ?? h.cut) : null, h.row, h.band);
+    }
   });
   cv.addEventListener('dblclick', (e) => { const h = hit(e); if (h.zone === 'track' && h.i >= 0) o.onSeek(h.t); });
   // колесо как в Premiere: прокрутка влево-вправо, Alt + колесо — масштаб у курсора

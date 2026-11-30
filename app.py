@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import math
+import base64
 import re
 import subprocess
 import sys
@@ -113,6 +115,7 @@ class State:
         self.busy = False
         self.class_key = None
         self.project_path = None
+        self.startup_project = None
         self.model_state = "loading"
         self.model_error = ""
         self.result_json = b"{}"
@@ -150,13 +153,34 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        m = re.match(r"^/(media|audio|light|half|screen)/(\d+)", self.path)
+        xs = re.match(r"^/stream/([cs])(\d+)_(\d+)", self.path)
+        if xs:   # отдельный звуковой поток исходника: звук компьютера в записи экрана и т. п.
+            group = (STATE.analysis or {}).get("clips" if xs.group(1) == "c" else "screens") or []
+            idx, k = int(xs.group(2)), int(xs.group(3))
+            if idx >= len(group) or k >= len(group[idx].get("audio_channels") or []):
+                return self.send_error(404)
+            try:
+                path = pipeline.stream_preview(group[idx]["path"], k)
+            except (OSError, RuntimeError):
+                return self.send_error(500)
+            return self._send_file(path)
+        m = re.match(r"^/(media|audio|light|half|screen|syncmic|clipaudio|aligned)/(\d+)", self.path)
         if not m:
             return super().do_GET()
         an = STATE.analysis
         idx = int(m.group(2))
         kind = m.group(1)
-        if kind == "screen":
+        if kind == "syncmic":
+            mics = (an or {}).get("mics", [])
+            if idx >= len(mics):
+                return self.send_error(404)
+            try:
+                path = pipeline.microphone_preview(mics[idx])
+            except (OSError, RuntimeError):
+                return self.send_error(500)
+            clip = {"proxy_ready": True, "audio_src": path}
+            kind = "audio"
+        elif kind == "screen":
             scr = (an or {}).get("screens") or []
             if idx >= len(scr):
                 return self.send_error(404)
@@ -166,6 +190,20 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(404)
         else:
             clip = an["clips"][idx]
+            if kind in ("clipaudio", "aligned"):
+                if kind == "aligned" and not clip["sync"]["ok"]:
+                    return self.send_error(404)
+                if kind == "clipaudio" and not clip["has_audio"]:
+                    return self.send_error(404)
+                try:
+                    if kind == "aligned":
+                        path = pipeline.aligned_preview(clip, an["mics"][clip["sync"]["mic"]])
+                    else:
+                        path = pipeline.microphone_preview(clip)
+                except (OSError, RuntimeError):
+                    return self.send_error(500)
+                clip = {"proxy_ready": True, "audio_src": path}
+                kind = "audio"
         if kind == "light":
             path = clip.get("light") if clip.get("light_ready") else None
         elif kind == "half":
@@ -176,6 +214,9 @@ class Handler(SimpleHTTPRequestHandler):
             path = clip["video_src"] if kind == "media" else clip.get("audio_src")
         if not path or not os.path.isfile(path):
             return self.send_error(404)
+        self._send_file(path)
+
+    def _send_file(self, path: str):
         size = os.path.getsize(path)
         start, end = 0, size - 1
         rng = self.headers.get("Range")
@@ -232,9 +273,7 @@ WAVE_FPS = 200
 
 
 def waveforms(an: dict) -> list[str]:
-    """Громкость звука микрофона для дорожки A1: 25 значений в секунду, 0–255, base64 по клипу."""
-    import base64
-
+    """Пики звука для дорожки A1: 200 значений в секунду, base64 по клипу."""
     import numpy as np
 
     if an.get("peaks"):
@@ -245,6 +284,25 @@ def waveforms(an: dict) -> list[str]:
         v = np.clip((e + 60.0) / 54.0, 0.0, 1.0) * 255.0
         out.append(base64.b64encode(v.astype(np.uint8).tobytes()).decode("ascii"))
     return out
+
+
+def set_wave_peaks(an: dict, index: int, peaks: bytes):
+    if not an.get("peaks"):
+        an["peaks"] = [base64.b64decode(v) for v in waveforms(an)]
+    if len(an["peaks"]) <= index:
+        an["peaks"].extend([b""] * (index + 1 - len(an["peaks"])))
+    an["peaks"][index] = peaks
+
+
+def refresh_sync_waves(an: dict):
+    for i, clip in enumerate(an["clips"]):
+        if not clip.get("sync_points") or not clip["sync"]["ok"]:
+            continue
+        mic = an["mics"][clip["sync"]["mic"]]
+        key = pipeline.sync_wave_key(clip, mic)
+        if clip.get("wave_sync") != key:
+            set_wave_peaks(an, i, pipeline.sync_wave(clip, mic))
+            clip["wave_sync"] = key
 
 
 def fmt_info(info) -> str:
@@ -259,7 +317,8 @@ def fmt_info(info) -> str:
 def file_public(fid: str, info) -> dict:
     return {"id": fid, "name": info.name, "kind": info.kind, "duration": info.duration, "info": fmt_info(info),
             "path": info.path, "noaudio": not info.has_audio, "noVideo": not info.has_video,
-            "w": info.width, "h": info.height, "fps": round(info.fps, 3), "sr": info.sample_rate, "ch": info.channels}
+            "w": info.width, "h": info.height, "fps": round(info.fps, 3), "sr": info.sample_rate, "ch": info.channels,
+            "streams": len(info.audio_channels), "voice": info.voice, "levels": info.stream_levels}
 
 
 # ---------- API для интерфейса ----------
@@ -271,7 +330,8 @@ def plan_from_edl(an: dict, auto: dict, edl: list, settings: dict) -> dict:
         if b - a <= 0.02:
             continue
         timeline.append({"clip": c, "in": round(a, 3), "out": round(b, 3), "t": round(t, 3), "kind": "main",
-                         "phrases": list(it.get("phrases") or []), "lab": it.get("lab"), "z": it.get("z")})
+                         "phrases": list(it.get("phrases") or []), "lab": it.get("lab"), "z": it.get("z"),
+                         "audio": it.get("audio"), "vol": it.get("vol"), "lvl": it.get("lvl")})
         t += b - a
     main_dur = t
     alts = [x for x in auto["timeline"] if x["kind"] == "alt"]
@@ -301,6 +361,8 @@ class Api:
                 push("modelState", {"state": STATE.model_state, "error": STATE.model_error})
 
             preload(STATE.settings["model"], done)
+        startup_project = STATE.startup_project
+        STATE.startup_project = None
         return {
             "modelState": STATE.model_state,
             "settings": STATE.settings,
@@ -308,6 +370,7 @@ class Api:
             "model": "VoiceType" if local else None,
             "gigaam": __import__("yaitserez.transcribe", fromlist=["x"]).gigaam_available(),
             "files": [file_public(k, v) for k, v in STATE.files.items()],
+            "startupProject": startup_project,
         }
 
     def save_settings(self, s: dict):
@@ -368,6 +431,26 @@ class Api:
         STATE.files.clear()
         return True
 
+    def set_voice(self, fid: str, stream: int):
+        """Из какого звукового потока файла брать речь (остальные — дополнительные дорожки)."""
+        from yaitserez.media import set_voice
+
+        f = STATE.files.get(fid)
+        if f is not None and 0 <= int(stream) < len(f.audio_channels):
+            f.voice = int(stream)
+            set_voice(f.path, f.voice)
+        return True
+
+    def stream_waves(self):
+        """Волны дополнительных звуковых потоков (звук компьютера): {ключ: base64}."""
+        if not STATE.analysis:
+            return {}
+        try:
+            return {k: base64.b64encode(v).decode("ascii") for k, v in pipeline.stream_waves(STATE.analysis).items()}
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return {}
+
     def set_kind(self, fid: str, kind: str):
         f = STATE.files.get(fid)
         if f is not None and kind in ("video", "audio", "screen") and (kind == "audio" or f.has_video):
@@ -400,6 +483,7 @@ class Api:
             an = pipeline.analyze(videos, mics, STATE.settings,
                                   lambda st, fr, msg: push("progress", {"stage": st, "fraction": fr, "message": msg}),
                                   lambda: STATE.cancel, on_proxy, screens=screens)
+            pipeline.ensure_streams(an)
             STATE.analysis = an
             self._classify()
             plan = cutter.build_plan(an, STATE.settings, STATE.overrides, STATE.word_overrides, STATE.trims)
@@ -472,22 +556,13 @@ class Api:
         if not infos:
             return {"added": [], "screens": pipeline.public_screens(STATE.analysis)}
         added = pipeline.add_extra(STATE.analysis, infos)
+        pipeline.ensure_streams(STATE.analysis)
         plan = cutter.build_plan(STATE.analysis, STATE.settings, STATE.overrides, STATE.word_overrides, STATE.trims)
         return {"added": [{"name": c["name"], "ok": c["sync"]["ok"], "track": c.get("track", 0)} for c in added],
                 "screens": pipeline.public_screens(STATE.analysis), "plan": plan}
 
     def add_tracks_dropped(self):
-        import time
-
-        from webview.dom import _dnd_state
-
-        for _ in range(20):
-            if _dnd_state["paths"]:
-                break
-            time.sleep(0.05)
-        paths = [p for _, p in _dnd_state["paths"]]
-        _dnd_state["paths"].clear()
-        return self.add_tracks(paths)
+        return self.add_tracks(self._take_dropped_paths())
 
     def _classify(self):
         """Разбор дублей зависит только от двух настроек — пересчитываем лишь при их смене."""
@@ -561,6 +636,10 @@ class Api:
         missing = [c["path"] for c in an["clips"] + an["mics"] if not os.path.isfile(c["path"])]
         if missing:
             return {"error": L("Не найдены исходники: ", "Source files not found: ") + ", ".join(os.path.basename(m) for m in missing[:4])}
+        try:
+            refresh_sync_waves(an)
+        except (OSError, RuntimeError) as e:
+            return {"error": L(f"Не удалось обновить звуковую волну: {e}", f"Could not refresh the audio waveform: {e}")}
         STATE.files.clear()
         self.add_paths([f["path"] for f in meta.get("files", [])])
         kinds = {f["path"]: f["kind"] for f in meta.get("files", [])}
@@ -579,6 +658,7 @@ class Api:
 
         def on_proxy(i, n, total, err, light=False):
             push("proxyReady", {"clip": i, "done": n, "total": total, "error": err, "light": light})
+        pipeline.ensure_streams(an)
         an["proxies"] = pipeline.ProxyQueue(an["clips"], an["mics"], on_proxy, lambda: False,
                                             light=STATE.settings.get("preview_quality") == "light")
         STATE.analysis = an
@@ -617,17 +697,7 @@ class Api:
         return {"started": True, "videos": len(videos), "mics": len(mics), "screens": len(screens)}
 
     def append_dropped(self):
-        import time
-
-        from webview.dom import _dnd_state
-
-        for _ in range(20):
-            if _dnd_state["paths"]:
-                break
-            time.sleep(0.05)
-        paths = [p for _, p in _dnd_state["paths"]]
-        _dnd_state["paths"].clear()
-        return self.append_sources(paths)
+        return self.append_sources(self._take_dropped_paths())
 
     def _append_run(self, videos, mics, screens):
         try:
@@ -637,6 +707,7 @@ class Api:
                                         lambda st, fr, msg: push("progress", {"stage": st, "fraction": fr, "message": msg}),
                                         lambda: STATE.cancel, on_proxy)
             STATE.class_key = None
+            pipeline.ensure_streams(STATE.analysis)
             self._classify()
             plan = cutter.build_plan(STATE.analysis, STATE.settings, STATE.overrides, STATE.word_overrides, STATE.trims)
             STATE.result_json = json.dumps({"analysis": pipeline.public_analysis(STATE.analysis), "plan": plan,
@@ -832,6 +903,49 @@ class Api:
         self.save_settings({"ui_lang": lang})
         return True
 
+    def set_sync_points(self, clip_index: int, points: list):
+        an = STATE.analysis
+        if STATE.busy or not an or type(clip_index) is not int or not 0 <= clip_index < len(an["clips"]):
+            return False
+        clip = an["clips"][clip_index]
+        if not clip["sync"]["ok"] or clip.get("audio_only") or not isinstance(points, list):
+            return False
+        clean = []
+        try:
+            for point in points:
+                start, offset = round(float(point["start"]), 4), round(float(point["offset"]), 4)
+                if not (0 <= start < clip["duration"] and math.isfinite(offset) and abs(offset) <= 86400):
+                    return False
+                clean.append({"start": start, "offset": offset})
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if len({p["start"] for p in clean}) != len(clean):
+            return False
+        updated = {**clip, "sync_points": sorted(clean, key=lambda p: p["start"])}
+        mic = an["mics"][clip["sync"]["mic"]]
+        try:
+            peaks = pipeline.sync_wave(updated, mic)
+            key = pipeline.sync_wave_key(updated, mic)
+        except (RuntimeError, OSError):
+            return False
+        if STATE.analysis is not an or STATE.busy:
+            return False
+        set_wave_peaks(an, clip_index, peaks)
+        clip.update(sync_points=updated["sync_points"], wave_sync=key)
+        return {"wave": base64.b64encode(peaks).decode("ascii"), "key": key}
+
+    def sync_sample(self, clip_index: int, at: float, offset: float):
+        from yaitserez.sync import sample_alignment
+
+        an = STATE.analysis
+        if not an or type(clip_index) is not int or not 0 <= clip_index < len(an["clips"]):
+            return None
+        clip = an["clips"][clip_index]
+        sync = clip["sync"]
+        if not sync["ok"] or not (0 <= at < clip["duration"] and math.isfinite(offset) and abs(offset) <= 86400):
+            return None
+        return sample_alignment(clip, an["mics"][sync["mic"]], at, offset)
+
     def export(self, edl: list | None = None):
         an = STATE.analysis
         if not an:
@@ -869,7 +983,8 @@ class Api:
         STATE.cancel = True
         threading.Timer(0.05, lambda: os._exit(0)).start()
 
-    def take_dropped(self):
+    @staticmethod
+    def _take_dropped_paths():
         """Страница зовёт это сразу после drop; WebView2 к этому моменту уже передал настоящие пути."""
         import time
 
@@ -881,7 +996,16 @@ class Api:
             time.sleep(0.05)
         paths = [p for _, p in _dnd_state["paths"]]
         _dnd_state["paths"].clear()
-        return self.add_paths(paths)
+        return paths
+
+    def take_dropped(self):
+        return self.add_paths(self._take_dropped_paths())
+
+    def dropped_project(self):
+        paths = self._take_dropped_paths()
+        if len(paths) == 1 and paths[0].lower().endswith(".yaitserez"):
+            return paths[0]
+        return None
 
     # --- кеш ---
     def cache_info(self):
@@ -952,6 +1076,7 @@ def set_window_icon(hwnd: int):
 
 def main():
     global WINDOW
+    STATE.startup_project = next((os.path.abspath(arg) for arg in sys.argv[1:] if arg.lower().endswith(".yaitserez")), None)
     set_app_identity()
     set_lang(STATE.settings.get("ui_lang", "ru"))
     port = start_server()
