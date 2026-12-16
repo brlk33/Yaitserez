@@ -24,7 +24,7 @@ PORT = 47661          # свой порт — не мешаем серверу �
 WINDOW = 40           # фраз в окне
 ZONE = 24             # по скольким из них модель принимает решение (остальное — контекст впереди)
 PARALLEL = 3
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -182,7 +182,8 @@ class Server:
             log = open(os.path.join(cache_dir(), "llm.log"), "w", encoding="utf-8", errors="replace")
             self.proc = subprocess.Popen(
                 [exe, "-m", model, "--host", "127.0.0.1", "--port", str(PORT), "-ngl", "99",
-                 "-c", str(2816 * PARALLEL), "-np", str(PARALLEL), "--no-webui", "-fa", "on"],
+                 "-c", str(2816 * PARALLEL), "-np", str(PARALLEL), "--no-webui", "-fa", "on",
+                 "-cram", "0"],   # запросы почти не повторяются: склад старых контекстов только гоняет память
                 cwd=os.path.dirname(exe), env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=_NO_WINDOW)
             t0 = time.time()
             while time.time() - t0 < 120:
@@ -217,15 +218,15 @@ SYSTEM_RU = (
     "Из записи собирают чистый монтаж, где каждая мысль звучит один раз — в последнем удачном варианте."
 )
 TASK_RU = (
-    "Отметь фразы с номерами от {a} до {b}, которые НЕ должны попасть в монтаж. Остальные фразы — только контекст.\n"
+    "Отметь фразы с номерами {ids}, которые НЕ должны попасть в монтаж. Остальные фразы — только контекст.\n"
     "Причины:\n"
     "- repeat — та же мысль позже сказана заново (дословно или другими словами, целиком или по частям в "
-    "нескольких следующих фразах). В by укажи номер более поздней фразы, которая её заменяет.\n"
+    "нескольких следующих фразах). После repeat укажи номер более поздней фразы, которая её заменяет.\n"
     "- unfinished — фраза оборвана или брошена, и мысль не доведена.\n"
     "- offscript — реплика не для зрителя: ругательство, комментарий к записи, обращение к оператору.\n"
     "Не отмечай фразу, если она добавляет новую мысль, которой нет в следующих фразах, или просто продолжает "
     "предыдущую. Если мысль больше не повторяется — оставь фразу. Сомневаешься — оставь.\n"
-    "Ответ — только JSON."
+    'Ответ — только JSON, коротко: {{"drop": ["3 repeat 7", "5 unfinished", "9 offscript"]}}.'
 )
 SYSTEM_EN = (
     "You are an experienced video editor. Below is a transcript of a raw monologue recording. The speaker often "
@@ -234,41 +235,42 @@ SYSTEM_EN = (
     "The goal is a clean edit where every idea is said once — in its last good version."
 )
 TASK_EN = (
-    "Mark the phrases numbered {a} to {b} that must NOT go into the edit. Other phrases are context only.\n"
+    "Mark the phrases numbered {ids} that must NOT go into the edit. Other phrases are context only.\n"
     "Reasons:\n"
     "- repeat — the same idea is said again LATER (verbatim or reworded, whole or split across later phrases). "
-    "Put the number of the later phrase that replaces it in `by`.\n"
+    "After `repeat` put the number of the later phrase that replaces it.\n"
     "- unfinished — the phrase is cut off or abandoned.\n"
     "- offscript — not meant for the audience: swearing, comments about the recording, talking to the crew.\n"
     "Do not mark a phrase that adds an idea not present in later phrases or simply continues the previous one. "
     "If the idea is not repeated later — keep it. When in doubt — keep it.\n"
-    "Answer with JSON only."
+    'Answer with short JSON only: {{"drop": ["3 repeat 7", "5 unfinished", "9 offscript"]}}.'
 )
-SCHEMA = {
-    "type": "object",
-    "properties": {"drop": {"type": "array", "items": {
-        "type": "object",
-        "properties": {"id": {"type": "integer"}, "why": {"type": "string", "enum": ["repeat", "unfinished", "offscript"]},
-                       "by": {"type": ["integer", "null"]}},
-        "required": ["id", "why", "by"]}}},
-    "required": ["drop"],
-}
 
 
-def _ask(lines: list[str], a: int, b: int, lang: str) -> list[dict]:
+def _ask(texts: list[str], ids: list[int], lang: str) -> list[tuple[int, str, int | None]]:
+    """texts — фразы окна, ids — номера (с 1), по которым нужно решение. Ответ — короткие строки «3 repeat 7»:
+    в прежнем виде (объект на каждую фразу) модель писала в разы больше текста, а время уходит именно на него."""
     en = lang == "en"
-    user = "\n".join(lines) + "\n\n" + (TASK_EN if en else TASK_RU).format(a=a, b=b)
+    lines = "\n".join(f"{k + 1}: {t}" for k, t in enumerate(texts))
+    user = lines + "\n\n" + (TASK_EN if en else TASK_RU).format(ids=", ".join(map(str, ids)))
+    nums = "|".join(map(str, ids))
+    schema = {"type": "object", "required": ["drop"], "properties": {"drop": {"type": "array", "maxItems": len(ids), "items": {
+        "type": "string", "pattern": f"^({nums}) (repeat [0-9]{{1,2}}|unfinished|offscript)$"}}}}
     body = json.dumps({
         "messages": [{"role": "system", "content": SYSTEM_EN if en else SYSTEM_RU}, {"role": "user", "content": user}],
-        "temperature": 0, "max_tokens": 900, "cache_prompt": True,
+        "temperature": 0, "max_tokens": 500, "cache_prompt": True,
         "chat_template_kwargs": {"enable_thinking": False},
-        "response_format": {"type": "json_schema", "json_schema": {"name": "takes", "schema": SCHEMA}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "takes", "schema": schema}},
     }).encode("utf-8")
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as r:
         out = json.loads(r.read().decode("utf-8"))
-    return json.loads(out["choices"][0]["message"]["content"]).get("drop", [])
+    res = []
+    for s in json.loads(out["choices"][0]["message"]["content"]).get("drop", []):
+        a = s.split()
+        res.append((int(a[0]), a[1], int(a[2]) if len(a) > 2 else None))
+    return res
 
 
 PAIR_SYS_RU = ("Ты — опытный видеомонтажёр. Перед тобой кусок расшифровки черновой записи урока. Спикер часто "
@@ -331,13 +333,16 @@ def _ask_pair(phrases: list[dict], i: int, lang: str, examples: list[dict] | Non
 
 
 def analyze(phrases: list[dict], lang: str = "ru", progress=None, cancelled=lambda: False,
-            examples: list[dict] | None = None) -> dict[int, dict]:
-    """{id фразы: {"why": ..., "by": ...}} для фраз, которые модель предлагает убрать."""
+            examples: list[dict] | None = None, need: tuple[set, set] | None = None) -> dict[int, dict]:
+    """{id фразы: {"why": ..., "by": ...}} для фраз, которые модель предлагает убрать.
+    need — (ids для разбора окнами, ids для точечного вопроса) из takes.llm_needed: спрашиваем только
+    о фразах, где ответ может изменить монтаж. Без need — обо всех."""
     if not phrases:
         return {}
     found = find()
     mname = os.path.basename(found[1]) if found else ""
-    key = hashlib.sha1(json.dumps([PROMPT_VERSION, lang, mname, [p["text"] for p in phrases], examples or []],
+    key = hashlib.sha1(json.dumps([PROMPT_VERSION, lang, mname, [p["text"] for p in phrases], examples or [],
+                                   [sorted(x) for x in need] if need else None],
                                   ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
     cpath = os.path.join(cache_dir(), f"llm_{key}.json")
     if os.path.isfile(cpath):
@@ -345,35 +350,32 @@ def analyze(phrases: list[dict], lang: str = "ru", progress=None, cancelled=lamb
             return {int(k): v for k, v in json.load(f).items()}
     SERVER.ensure(lambda m: progress and progress(0.0, m))
     n = len(phrases)
-    starts = list(range(0, n, ZONE))
+    every = {p["id"] for p in phrases}
+    need_win, need_pair = need or (every, every)
+    ask_win = need_win | need_pair
+    starts = [st for st in range(0, n, ZONE) if any(p["id"] in ask_win for p in phrases[st:st + ZONE])]
     done = [0]
     lock = threading.Lock()
 
     def one(st):
         if cancelled():
             return []
-        a, b = st, min(st + ZONE, n) - 1
         win = phrases[st:st + WINDOW]
-        lines = [f"{p['id']}: {p['text']}" for p in win]
+        ids = [k + 1 for k, p in enumerate(win[:ZONE]) if p["id"] in ask_win]
         try:
-            res = _ask(lines, phrases[a]["id"], phrases[b]["id"], lang)
+            res = _ask([p["text"] for p in win], ids, lang)
         except Exception:  # noqa: BLE001  — один сбойный кусок не должен ронять весь разбор
             res = []
         with lock:
             done[0] += 1
             if progress:
-                progress(0.5 * done[0] / len(starts), L(f"Смысловой разбор: {done[0]} из {len(starts)}",
+                progress(0.6 * done[0] / len(starts), L(f"Смысловой разбор: {done[0]} из {len(starts)}",
                                                   f"Meaning analysis: {done[0]} of {len(starts)}"))
-        ids = {p["id"] for p in win}
-        zone = {p["id"] for p in phrases[a:b + 1]}
         out = []
-        for d in res:
-            pid, why, by = d.get("id"), d.get("why"), d.get("by")
-            if pid not in zone or why not in ("repeat", "unfinished", "offscript"):
-                continue
-            if why == "repeat" and not (isinstance(by, int) and by in ids and by > pid):
+        for k, why, by in res:
+            if why == "repeat" and not (by and k < by <= len(win)):
                 continue  # повтор без более поздней замены — не верим
-            out.append((pid, {"why": why, "by": by if why == "repeat" else None}))
+            out.append((win[k - 1]["id"], {"why": why, "by": win[by - 1]["id"] if why == "repeat" else None}))
         return out
 
     result: dict[int, dict] = {}
@@ -383,6 +385,8 @@ def analyze(phrases: list[dict], lang: str = "ru", progress=None, cancelled=lamb
 
     # второй проход: про каждую фразу отдельно — переговорена ли она дальше. Дополняет первый:
     # где первый проход не назвал фразу повтором, берём ответ второго (с номером замены)
+    todo = [i for i, p in enumerate(phrases)
+            if p["id"] in need_pair and (result.get(p["id"]) or {}).get("why") != "repeat"]
     done2 = [0]
 
     def pair(i):
@@ -395,12 +399,12 @@ def analyze(phrases: list[dict], lang: str = "ru", progress=None, cancelled=lamb
         with lock:
             done2[0] += 1
             if progress and done2[0] % 10 == 0:
-                progress(0.5 + 0.5 * done2[0] / n, L(f"Ищу переговорённые фразы: {done2[0]} из {n}",
-                                         f"Looking for re-recorded phrases: {done2[0]} of {n}"))
+                progress(0.6 + 0.4 * done2[0] / len(todo), L(f"Ищу переговорённые фразы: {done2[0]} из {len(todo)}",
+                                         f"Looking for re-recorded phrases: {done2[0]} of {len(todo)}"))
         return i, r
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
-        for i, by in ex.map(pair, range(n)):
+        for i, by in ex.map(pair, todo):
             pid = phrases[i]["id"]
             if by is not None and by > pid and (pid not in result or result[pid]["why"] != "repeat"):
                 result[pid] = {"why": "repeat", "by": by}

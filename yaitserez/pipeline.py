@@ -532,7 +532,8 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
                 hints = llm.analyze(phrases, "en" if lang == "en" else "ru",
                                     progress=lambda fr, msg: (check(), progress("takes", fr, msg)),
                                     cancelled=cancelled,
-                                    examples=(settings.get("learned") or {}).get("examples") or None)
+                                    examples=(settings.get("learned") or {}).get("examples") or None,
+                                    need=takes.llm_needed(words, phrases))
             except Cancelled:
                 raise
             except Exception as e:  # noqa: BLE001 — без модели работаем на правилах
@@ -650,7 +651,7 @@ def append_sources(old: dict, videos: list[MediaInfo], mics: list[MediaInfo], sc
         hints[int(k) + n_ph] = {**v, "by": (v["by"] + n_ph) if isinstance(v.get("by"), int) else v.get("by")}
     old["llm"] = hints
     old.setdefault("more_proxies", []).append(new.get("proxies"))
-    for k in ("_breaths", "_onsets", "_offsets"):
+    for k in ("_breaths", "_wave", "_wave_on", "_wave_off"):
         old.pop(k, None)
     classify(old, settings)          # дубли — по всему материалу: новый дубль может заменить старый
     return len(new["clips"])
@@ -778,7 +779,8 @@ def reanalyze(analysis: dict, ids: list[int], settings: dict, progress=None, can
     try:
         res = llm.analyze(sub, "en" if settings.get("language") == "en" else "ru",
                           progress=progress, cancelled=cancelled,
-                          examples=(settings.get("learned") or {}).get("examples") or None)
+                          examples=(settings.get("learned") or {}).get("examples") or None,
+                          need=tuple(s & {p["id"] for p in sub} for s in takes.llm_needed(analysis["words"], phrases)))
     finally:
         llm.SERVER.stop()
         tr.preload(settings.get("model", "large-v3-turbo"))

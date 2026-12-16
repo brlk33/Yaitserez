@@ -144,7 +144,8 @@ def _refresh_hints(an: dict, settings: dict, examples: list[dict], progress, can
     if not llm.available():
         return an.get("llm") or {}
     lang = "en" if settings.get("language") == "en" else "ru"
-    return llm.analyze(an["phrases"], lang, progress=progress, cancelled=cancelled, examples=examples)
+    return llm.analyze(an["phrases"], lang, progress=progress, cancelled=cancelled, examples=examples,
+                       need=takes.llm_needed(an["words"], an["phrases"]))
 
 
 def run(paths: list[str], settings: dict, progress=lambda fr, msg: None, cancelled=lambda: False,

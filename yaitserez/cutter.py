@@ -122,50 +122,10 @@ def speech_threshold(env: np.ndarray) -> float:
 
 
 UNVOICED = set("сшфхчцщктпsfhkptc")
-PLOSIVE = set("кптчцkptc")       # смычка + щелчок: до 0,12 с перед гласной
-FRICATIVE = set("сшщфхsfh")      # шипящие: до 0,18 с
 
 
-VOWELS = set("аеёиоуыэюяaeiouy")
 VAD_VOICE = 190     # 0,75: нейросеть уверена — голос
 VAD_BREATH = 165    # меньше 0,65: звук не голос (вдох, дыхание, щелчок)
-VOICED_C = set("взжбдглмнрйvzbdglmnrwj")
-
-
-def consonant_room(letter: str) -> float:
-    """Сколько звука до/после гласной может занимать глухая согласная на краю слова."""
-    return 0.12 if letter in PLOSIVE else 0.18 if letter in FRICATIVE else 0.0
-
-
-def _cluster_room(cluster: str, tail: bool) -> float:
-    room = 0.0
-    for ch in cluster:
-        if ch in "чц":
-            room += 0.16   # «ч» в «что», «чтобы» звучит как «ш» — длинный шум
-        elif ch in PLOSIVE:
-            room += 0.10
-        elif ch in FRICATIVE:
-            room += 0.15
-        elif ch in VOICED_C:
-            room += 0.08   # «в» перед «т» звучит как «ф», «з» как «с» — тоже шум, тоже часть слова
-    if tail and cluster.endswith(("ь", "ъ")):
-        room += 0.05       # мягкий конец («ть», «сь») тянется дольше
-    return min(room, 0.32)
-
-
-def head_room(word: str) -> tuple[float, bool]:
-    """(запас на согласные перед первой гласной, есть ли среди них смычка)."""
-    w = "".join(ch for ch in word.lower() if ch.isalpha())
-    i = next((k for k, ch in enumerate(w) if ch in VOWELS), len(w))
-    cl = w[:i]
-    return _cluster_room(cl, False), any(ch in PLOSIVE for ch in cl)
-
-
-def tail_room(word: str) -> tuple[float, bool]:
-    w = "".join(ch for ch in word.lower() if ch.isalpha())
-    i = max((k for k, ch in enumerate(w) if ch in VOWELS), default=-1)
-    cl = w[i + 1:]
-    return _cluster_room(cl, True), any(ch in PLOSIVE for ch in cl)
 
 
 def strong_level(env: np.ndarray) -> float:
@@ -272,195 +232,108 @@ def detect_breaths(env: np.ndarray, low: np.ndarray, spans: list[tuple[float, fl
     return out
 
 
-class Edges:
-    """Настоящие края голоса у слова и вдохи рядом с ними.
+WAVE_DROP = 24.0     # край слова — где волна на столько дБ тише самого громкого места слова…
+WAVE_FLOOR = 20.0    # …но не ближе этого к шуму комнаты: вдохи и шорохи остаются ниже
+MIN_REMOVED = 0.15   # ради меньшей экономии паузу не режем: такие склейки приходилось сращивать руками
+BREATH_GAP = 0.05    # пауза с вдохом длиннее заданной хотя бы на столько — вдох вырезаем
+HEAD = 0.04          # запас перед словом на склейке
 
-    Whisper ставит начало первого слова в среднем на 0,18 с раньше голоса — туда часто попадает вдох.
-    Здесь начало ищется по самому звуку: первый кадр, где громко и много низких частот (голос).
+
+class Wave:
+    """Начало и конец слова только по форме волны — так, как их видно глазами на дорожке.
+
+    Время из распознавания гуляет на 100–300 мс, поэтому оно лишь подсказывает, где искать слово.
+    Порог один на слово, отсчитан от его собственной громкости, и одинаков для начала и конца.
     """
 
-    def __init__(self, env, low, thr, sens, per=None, vad=None):
+    GAP = 9      # тишина до 90 мс внутри слова — смычка («т», «к», «п»), слово не кончилось
+    MIN = 2      # всплеск короче 20 мс — щелчок
+
+    def __init__(self, env: np.ndarray, words: list[dict]):
         self.env = env
-        self.low = low.astype(np.float32)
-        self.per = per.astype(np.float32) if per is not None else None
-        self.vad = vad
-        self.n = min(len(env), len(low), len(per) if per is not None else 1 << 30, len(vad) if vad is not None else 1 << 30)
-        self.thr = thr
-        self.floor = float(np.percentile(env[:self.n], 15)) if self.n else -100.0
-        self.db, self.low_max, self.min_len = breath_params(sens)
+        self.words = words        # слова этого клипа по порядку
+        self.floor = float(np.percentile(env, 15)) if len(env) else -100.0
 
-        self.strong = strong_level(env[:self.n]) if self.n else 0.0
+    def _thr(self, s: int, e: int) -> float | None:
+        core = self.env[max(0, s - 5):max(e + 5, s + 5)]
+        if not len(core):
+            return None
+        peak = float(np.percentile(core, 95))
+        if peak < self.floor + 14:
+            return None      # здесь тишина — распознавание промахнулось, волна не поможет
+        thr = max(peak - WAVE_DROP, self.floor + WAVE_FLOOR)
+        return thr if thr < peak - 6 else max(peak - 10.0, self.floor + 6.0)   # слово сказано совсем тихо
 
-    def voiced(self, k):
-        # голос — громко и с низкими частотами; тихое мычание, вдох и щелчок языком сюда не попадают
-        return 0 <= k < self.n and self.low[k] >= 0.55 and self.env[k] > self.strong
+    def _span(self, i: int) -> tuple[int, int]:
+        """Где искать слово. «И», «а», «но» распознавание помечает отрезком в 40 мс — расширяем его до
+        настоящей длины слога, не залезая к соседям."""
+        w = self.words[i]
+        s, e = int(w["s"] * ENV_FPS), int(w["e"] * ENV_FPS)
+        if e - s < 15:
+            a = int(self.words[i - 1]["e"] * ENV_FPS) if i > 0 else 0
+            b = int(self.words[i + 1]["s"] * ENV_FPS) if i + 1 < len(self.words) else len(self.env)
+            s, e = max(s - 8, min(s, a)), min(e + 10, max(e, b))
+        return s, e
 
-    def tonal(self, k):
-        """Опорный кадр голоса: нейросеть уверена, что это голос (без неё — высота тона или громкость)."""
-        if self.vad is not None:
-            return 0 <= k < self.n and self.vad[k] >= VAD_VOICE and self.env[k] > self.floor + 6
-        if self.per is None:
-            return self.voiced(k)
-        return 0 <= k < self.n and self.per[k] >= 0.5 and self.env[k] > self.strong - 4
+    def islands(self, a: int, b: int, thr: float) -> list[list[int]]:
+        """Участки звука громче порога в [a, b)."""
+        a, b = max(0, a), min(len(self.env), b)
+        k = np.flatnonzero(self.env[a:b] > thr) + a
+        if not len(k):
+            return []
+        br = np.flatnonzero(np.diff(k) > self.GAP)
+        out = [[int(x), int(y) + 1] for x, y in zip(np.r_[k[0], k[br + 1]], np.r_[k[br], k[-1]])]
+        return [x for x in out if x[1] - x[0] >= self.MIN]
 
-    def anchor(self, k):
-        return sum(self.tonal(k + j) for j in range(4)) >= 3
+    def _seam(self, a: int, b: int) -> int:
+        """Слова слиты: режем в самом тихом месте у стыка."""
+        a, b = max(0, a), min(len(self.env), b)
+        return a + int(np.argmin(self.env[a:b])) if b > a + 1 else a
 
-    def loud(self, k):
-        return 0 <= k < self.n and self.env[k] > self.strong
+    def end(self, i: int) -> float:
+        w = self.words[i]
+        nx = self.words[i + 1] if i + 1 < len(self.words) else None
+        s, e = self._span(i)
+        thr = self._thr(s, e)
+        if thr is None:
+            return w["e"]
+        lim = min(e + 50, int(nx["s"] * ENV_FPS) + 8) if nx else e + 50
+        isl = self.islands(s - 5, max(lim, s + 5), thr)
+        # звук сразу за словом, который кончился до следующего слова, — это его протянутый хвост («в-в-в», «к-э»)
+        ns = int(nx["s"] * ENV_FPS) if nx else e + 50
+        isl = [x for x in isl if x[0] < e - 2 or (x[0] < e + 15 and x[1] < ns - 3)] or isl[:1]
+        if not isl:
+            return w["e"]
+        k = isl[-1][1]
+        if nx and k >= lim - 1 and lim < e + 50:
+            k = self._seam(max(s + 3, int(nx["s"] * ENV_FPS) - 12), int(nx["s"] * ENV_FPS) + 12)
+        return max(k / ENV_FPS, w["s"] + 0.03)
 
-    def breathy(self, k):
-        if not (0 <= k < self.n and self.env[k] > self.floor + self.db):
-            return False
-        if self.vad is not None:   # звучит, но не голос — вдох, дыхание, щелчок
-            return self.vad[k] < VAD_BREATH
-        if self.low[k] < self.low_max:
-            return True
-        # дыхание в микрофон низкочастотное, но без высоты тона и тише голоса
-        return self.per is not None and self.per[k] < 0.3 and self.env[k] < self.strong + 4 and self.env[k] > self.floor + self.db + 2
+    def start(self, i: int) -> float:
+        w = self.words[i]
+        pv = self.words[i - 1] if i > 0 else None
+        s, e = self._span(i)
+        thr = self._thr(s, e)
+        if thr is None:
+            return w["s"]
+        lim = max(s - 30, int(pv["e"] * ENV_FPS) - 8) if pv else s - 30
+        isl = self.islands(min(lim, e - 5), e + 5, thr)
+        isl = [x for x in isl if x[1] > s + 2] or isl[-1:]
+        # отдельный тихий звук перед словом — вдох или щелчок, а не слово
+        while len(isl) > 1 and isl[1][0] - isl[0][1] > 12 \
+                and self.env[isl[0][0]:isl[0][1]].max() < self.env[isl[1][0]:isl[1][1]].max() - 10:
+            isl.pop(0)
+        if not isl:
+            return w["s"]
+        k = isl[0][0]
+        if pv and k <= lim + 1 and lim > s - 30:
+            k = self._seam(int(pv["e"] * ENV_FPS) - 12, min(e - 3, int(pv["e"] * ENV_FPS) + 12))
+        return min(k / ENV_FPS, w["e"] - 0.03)
 
-    def onset(self, t_from: float, t_word: float) -> float | None:
-        """Начало голоса: первая опора с высотой тона от t_from до t_word + 0,8 с, и от неё назад —
-        пока звук громкий, как голос (так в начало попадают «е» и «щ» перед опорной «ё»,
-        а вдох, дыхание в микрофон и мычание — нет)."""
-        a, b = int(t_from * ENV_FPS), min(self.n - 4, int((t_word + 0.8) * ENV_FPS))
-        for k in range(max(0, a), b):
-            if self.anchor(k):
-                j, gap, start = k - 1, 0, k
-                while j >= max(a, 0):
-                    if self.loud(j):
-                        start, gap = j, 0
-                    else:
-                        gap += 1
-                        if gap > 2:
-                            break
-                    j -= 1
-                return start / ENV_FPS
-        return None
-
-    def offset(self, t_word_end: float, t_to: float) -> float | None:
-        """Конец голоса: последняя опора с высотой тона перед t_to (назад до t_word_end − 0,6 с),
-        и от неё вперёд, пока звук громкий, как голос."""
-        a, b = int((t_word_end - 0.6) * ENV_FPS), int(t_to * ENV_FPS)
-        for k in range(min(b, self.n - 4), max(a, 2), -1):
-            if self.anchor(k):
-                j, gap, end = k + 4, 0, k + 4
-                while j < min(b, self.n):
-                    if self.loud(j) or (self.vad is not None and self.vad[j] >= VAD_VOICE and self.env[j] > self.floor + 6):
-                        end, gap = j + 1, 0
-                    else:
-                        gap += 1
-                        if gap > 2:
-                            break
-                    j += 1
-                return end / ENV_FPS
-        return None
-
-    def sounding(self, k):
-        return 0 <= k < self.n and self.env[k] > self.floor + self.db
-
-    def sound_before(self, t_on: float, max_back: float, t_limit: float, max_gap: int = 6) -> float:
-        """Начало звучания слова: от начала голоса назад, пока есть звук (смычка до 60 мс не прерывает).
-        Так в слово попадают глухие начала — «к», «т», «п», «с» — а не только гласная."""
-        k = int(t_on * ENV_FPS) - 1
-        lo = max(int((t_on - max_back) * ENV_FPS), int(t_limit * ENV_FPS), 0)
-        start, gap, breath_run = int(t_on * ENV_FPS), 0, 0
-        while k >= lo:
-            # тихий звук «не голос» с низкими частотами — это вдох, а не согласная: дальше не идём
-            # (у «с», «ш», «ф», «т» шум громче и почти без низких частот)
-            if self.vad is not None and self.sounding(k) and self.vad[k] < VAD_BREATH                     and self.env[k] < self.floor + 10 and self.low[k] > 0.12:
-                breath_run += 1          # похоже на вдох; одиночные кадры — хвост согласной, 40 мс подряд — уже вдох
-                if breath_run >= 4:
-                    break
-                k -= 1
-                continue
-            breath_run = 0
-            if self.sounding(k):
-                start, gap = k, 0
-            else:
-                gap += 1
-                if gap > max_gap:
-                    break
-            k -= 1
-        return start / ENV_FPS
-
-    def sound_after(self, t_off: float, max_fwd: float, t_limit: float) -> float:
-        """Конец звучания слова: после конца голоса вперёд — смычка и щелчок «к»/«т» тоже часть слова."""
-        k = int(t_off * ENV_FPS)
-        hi = min(int((t_off + max_fwd) * ENV_FPS), int(t_limit * ENV_FPS), self.n)
-        end, gap = int(t_off * ENV_FPS), 0
-        while k < hi:
-            if self.sounding(k):
-                end, gap = k + 1, 0
-            else:
-                gap += 1
-                if gap > 6:
-                    break
-            k += 1
-        return end / ENV_FPS
-
-    def breath_before(self, t: float, t_limit: float) -> tuple[float, float] | None:
-        """Вдох, кончающийся перед моментом t (ищем назад до t_limit). Тишина > 0,15 с прерывает поиск."""
-        k, lo = int(t * ENV_FPS) - 1, max(0, int(t_limit * ENV_FPS))
-        end = start = None
-        quiet = 0
-        count = 0
-        while k >= lo:
-            if self.breathy(k):
-                if end is None:
-                    end = k + 1
-                start = k
-                count += 1
-                quiet = 0
-            else:
-                quiet += 1
-                if quiet > (15 if end is None else 4):
-                    break
-            k -= 1
-        if end is not None and count >= self.min_len:
-            return start / ENV_FPS, end / ENV_FPS
-        return None
-
-    def breath_after(self, t: float, t_limit: float) -> tuple[float, float] | None:
-        """Вдох/выдох, начинающийся после момента t (ищем вперёд до t_limit)."""
-        k, hi = int(t * ENV_FPS), min(self.n, int(t_limit * ENV_FPS))
-        start = end = None
-        quiet = 0
-        count = 0
-        while k < hi:
-            if self.breathy(k):
-                if start is None:
-                    start = k
-                end = k + 1
-                count += 1
-                quiet = 0
-            else:
-                quiet += 1
-                if start is not None and quiet > 4:
-                    break
-            k += 1
-        if start is not None and count >= self.min_len:
-            return start / ENV_FPS, end / ENV_FPS
-        return None
-
-
-def _refine(env: np.ndarray, thr: float, t: float, direction: int, limit: float, stop: float | None = None) -> float:
-    """Подтянуть границу слова по громкости (Whisper ставит их неточно), не заходя за stop."""
-    f = int(round(t * ENV_FPS))
-    steps = int(limit * ENV_FPS)
-    best = f
-    for k in range(1, steps + 1):
-        g = f + direction * k
-        if g < 0 or g >= len(env):
-            break
-        if stop is not None and (g / ENV_FPS <= stop if direction < 0 else g / ENV_FPS >= stop):
-            break
-        if env[g] > thr:
-            best = g
-        elif abs(g - best) > 3:  # 30 мс тишины — дальше не ищем
-            break
-    t2 = best / ENV_FPS
-    return min(t, t2) if direction < 0 else max(t, t2)
+    def sound_after(self, t: float, limit: float, thr: float) -> float:
+        """Где после t снова начинается звук (не дальше limit)."""
+        isl = self.islands(int(t * ENV_FPS) + 2, int(limit * ENV_FPS), thr)
+        return min(limit, isl[0][0] / ENV_FPS) if isl else limit
 
 
 def effective_status(p: dict, overrides: dict) -> str:
@@ -528,7 +401,7 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
     equalize = settings.get("equalize", True)
     pos_pause = max(pause, 0.0)
     if equalize:
-        max_pause = pos_pause + 0.08          # каждая пауза длиннее заданной сжимается — паузы звучат одинаково
+        max_pause = pos_pause + MIN_REMOVED   # чуть более длинную естественную паузу не трогаем
     else:
         max_pause = max(float(settings.get("max_pause", 0.5)), pos_pause + 0.02)
 
@@ -536,7 +409,6 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
     cut_words = word_cut_reasons(analysis, settings, word_overrides)
 
     lows = analysis.get("low") or []
-    edges: dict[int, Edges] = {}
     breaths: dict[int, list] = {}
     cache = analysis.setdefault("_breaths", {})
     for ci in range(len(clips)):
@@ -545,7 +417,6 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             per = pers[ci] if ci < len(pers) else None
             vads = analysis.get("vad") or []
             vad = vads[ci] if ci < len(vads) else None
-            edges[ci] = Edges(analysis["env"][ci], lows[ci], analysis["thr"][ci], sens, per, vad)
             if cut_breaths:
                 key = (ci, round(sens, 2))
                 if key not in cache:
@@ -565,60 +436,28 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             k += 1
         return None
 
-    onset_cache = analysis.setdefault("_onsets", {})
+    # края слов — только по волне (класс Wave), один раз на проект
+    waves = analysis.setdefault("_wave", {})
+    first_of: dict[int, int] = {}
+    for i, w in enumerate(words):
+        first_of.setdefault(w["clip"], i)
+    for ci, base in first_of.items():
+        if ci not in waves:
+            waves[ci] = Wave(analysis["env"][ci], [w for w in words if w["clip"] == ci])
+    on_cache = analysis.setdefault("_wave_on", {})
+    off_cache = analysis.setdefault("_wave_off", {})
 
-    def word_onset(i: int):
-        """(начало голоса у слова i, вдох прямо перед ним или None)."""
-        key = (i, round(sens, 2), cut_breaths, 3)
-        if key not in onset_cache:
-            w = words[i]
-            ed = edges.get(w["clip"])
-            prev_e = words[i - 1]["e"] if i > 0 and words[i - 1]["clip"] == w["clip"] else 0.0
-            if ed is None:
-                onset_cache[key] = (w["s"], None)
-            else:
-                lim = prev_e + 0.02
-                if not re.search(r"[аеёиоуыэюяaeiouy]", w["n"]):
-                    on = max(w["s"], lim)  # слово без гласной («к», «с», «в») — берём как есть
-                else:
-                    # окно до конца слова: Whisper бывает растягивает слово, и голос в нём ближе к концу
-                    on = ed.onset(max(w["s"] - 0.15, lim), max(w["s"], w["e"] - 0.7))
-                    if on is None or on > w["e"]:
-                        on = w["s"]
-                room, plos = head_room(w["n"])
-                # назад тянемся только на длину согласных, с которых слово начинается («вт», «чт», «ш»…);
-                # дальше — кандидат во вдох. Без смычки разрыв больше 30 мс — это уже щелчок, не слово
-                snd = ed.sound_before(on, room, lim, 6 if plos else 3) if room else on - 0.02
-                snd = min(snd, on - 0.02)
-                br = ed.breath_before(snd - 0.01, max(lim, snd - 1.5)) if cut_breaths else None
-                onset_cache[key] = (snd, br)
-        return onset_cache[key]
+    def word_on(i: int) -> float:
+        if i not in on_cache:
+            ci = words[i]["clip"]
+            on_cache[i] = waves[ci].start(i - first_of[ci])
+        return on_cache[i]
 
-    offset_cache = analysis.setdefault("_offsets", {})
-
-    def word_offset(i: int, hi: float):
-        """(конец голоса у слова i, начало вдоха/выдоха сразу после него или None)."""
-        key = (i, round(sens, 2), cut_breaths, round(hi, 2), 3)
-        if key not in offset_cache:
-            w = words[i]
-            ed = edges.get(w["clip"])
-            if ed is None:
-                offset_cache[key] = (w["e"], None)
-            else:
-                off = ed.offset(w["e"], min(w["e"] + 0.25, hi))
-                if off is None or off < w["s"]:
-                    off = w["e"]
-                room, _ = tail_room(w["n"])
-                snd = ed.sound_after(off, room + 0.03, hi) if room else off + 0.03
-                snd = max(snd, off + 0.03)
-                stop = None
-                if cut_breaths:
-                    ba = ed.breath_after(snd + 0.01, min(snd + 1.5, hi + 0.03))
-                    b2 = breath_in(w["clip"], snd, snd + 1.5)
-                    cands = [x[0] for x in (ba, b2) if x is not None]
-                    stop = min(cands) if cands else None
-                offset_cache[key] = (snd, stop)
-        return offset_cache[key]
+    def word_off(i: int) -> float:
+        if i not in off_cache:
+            ci = words[i]["clip"]
+            off_cache[i] = waves[ci].end(i - first_of[ci])
+        return off_cache[i]
 
     def runs_for(selected) -> list[list[int]]:
         """Непрерывные куски речи. Кусок рвётся на вырезанном слове, на паузе длиннее порога и на вдохе."""
@@ -629,9 +468,9 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             w = words[i]
             prev = words[cur[-1]] if cur else None
             if prev is not None and i == cur[-1] + 1 and w["clip"] == prev["clip"] and (
-                not remove_silence or (w["s"] - prev["e"] <= max_pause and not (
-                    cut_breaths and breath_split and w["s"] - prev["e"] > 0.12
-                    and (breath_in(w["clip"], prev["e"], w["s"]) or word_onset(i)[1])))
+                not remove_silence or (word_on(i) - word_off(cur[-1]) <= max_pause and not (
+                    cut_breaths and breath_split and word_on(i) - word_off(cur[-1]) > pos_pause + BREATH_GAP
+                    and breath_in(w["clip"], word_off(cur[-1]), word_on(i))))
             ):
                 cur.append(i)
             else:
@@ -649,14 +488,15 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
         dur = clips[ci]["duration"]
         prev_w = words[run[0] - 1] if run[0] > 0 and words[run[0] - 1]["clip"] == ci else None
         next_w = words[run[-1] + 1] if run[-1] + 1 < len(words) and words[run[-1] + 1]["clip"] == ci else None
-        lo = prev_w["e"] + 0.03 if prev_w is not None else 0.0
-        hi = next_w["s"] - 0.03 if next_w is not None else dur
-        snd_on, br = word_onset(run[0])
-        s0 = max(snd_on - 0.01, lo, 0.0)
-        head_lim = max(lo, br[1] + 0.03) if br is not None else lo
-        snd_off, stop = word_offset(run[-1], hi)
-        e0 = min(snd_off + 0.01, max(hi, snd_off), dur)
-        tail_lim = min(hi, stop - 0.04) if stop is not None else hi
+        wave = waves[ci]
+        lo = word_off(run[0] - 1) if prev_w is not None else 0.0
+        hi = word_on(run[-1] + 1) if next_w is not None else dur
+        s0 = max(word_on(run[0]), 0.0)
+        e0 = min(word_off(run[-1]), dur)
+        # пауза берётся из тишины рядом; слышимый звук в ней (громкий вдох, стук, чужое слово) не захватываем
+        loud = wave.floor + WAVE_FLOOR
+        tail_lim = wave.sound_after(e0, min(hi, e0 + 2.0), loud)
+        head_lim = min(lo, s0)
         if not remove_silence:
             # без удаления тишины: начало и конец клипа сохраняем, паузы внутри не трогаем
             if prev_w is None:
@@ -691,7 +531,7 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             tail = min(pause, tail_room)
             head = min(pause - tail, head_room)
         else:  # auto: чуть-чуть перед словом для естественной атаки, остальное — из чистого хвоста
-            head = min(0.03, head_room, pause)
+            head = min(HEAD, head_room, pause)
             tail = min(pause - head, tail_room)
             head = min(pause - tail, head_room)
         a["out"] = a["ve"] + tail
@@ -715,8 +555,7 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
                     i in cut_words for i in range(a["hi"] + 1, b["lo"]))
                 if not remove_silence and contiguous:
                     a["out"] = b["in"] = b["s0"]  # без удаления тишины соседние куски склеиваются как были
-                elif contiguous and b["vs"] - a["ve"] <= pos_pause + 0.02 and pause >= 0 \
-                        and not (breath_split and breath_in(a["clip"], a["ve"], b["vs"])):
+                elif contiguous and b["vs"] - a["ve"] <= pos_pause + 0.02 and pause >= 0:
                     a["out"] = b["in"] = b["vs"]  # пауза и так не длиннее заданной — не режем
                 else:
                     distribute(a, b)
@@ -783,8 +622,7 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
 
     _attach_screens(analysis, timeline)
     orig = sum(c["duration"] for c in clips)
-    n_breaths = sum(len(v) for v in breaths.values()) + sum(
-        1 for k, v in onset_cache.items() if v[1] and k[1] == round(sens, 2) and k[2])
+    n_breaths = sum(len(v) for v in breaths.values())
     return {
         "timeline": timeline,
         "duration": round(t, 3),

@@ -227,6 +227,44 @@ def _prefix_of(p: dict, q: dict) -> bool:
     return len(a) < len(b) and _ratio(a, b[:len(a) + 1]) >= 0.7
 
 
+def llm_needed(words: list[dict], phrases: list[dict], window: int = 12,
+               max_distance: float = 150.0) -> tuple[set[int], set[int]]:
+    """О каких фразах вообще стоит спрашивать модель: (разбор окнами, точечный вопрос про повтор).
+    Подсказка «не для зрителя» / «брошена» работает в classify только у фраз без смысловых слов, с матом
+    или без точки в конце, а «повтор» — только если у фразы есть общие слова с более поздней.
+    Остальные ответы classify отбрасывает, а времени на них уходит около половины."""
+    import math
+
+    n = len(phrases)
+    df: dict[str, int] = {}
+    for p in phrases:
+        for st in _stems(p["tokens"]):
+            df[st] = df.get(st, 0) + 1
+
+    def weight(st: str) -> float:
+        return math.log(1 + n / df.get(st, 1))
+
+    win, pair = set(), set()
+    for i, p in enumerate(phrases):
+        stems = _stems(p["tokens"])
+        if len(stems) <= 1 or any(is_profane(t) for t in p["tokens"]) \
+                or not TERMINAL.search(words[p["words"][-1]]["w"]):
+            win.add(p["id"])
+        if not stems:
+            pair.add(p["id"])
+            continue
+        for j in range(i + 1, min(n, i + 1 + window)):
+            q = phrases[j]
+            if q["clip"] == p["clip"] and q["start"] - p["end"] > max_distance:
+                break
+            cov, _sh = _coverage(p, [q], weight)
+            # 0.35 — порог доверия номеру от модели (pair_cov); ниже — только «переговорил по кусочкам»
+            if cov >= 0.35 or (cov >= 0.25 and _coverage(p, phrases[j:j + 3], weight)[0] >= 0.55):
+                pair.add(p["id"])
+                break
+    return win, pair
+
+
 def classify(words: list[dict], phrases: list[dict], *, enabled: bool = True, prefer: str = "last",
              strictness: str = "medium",
              window: int = 12, max_distance: float = 150.0, llm: dict | None = None,

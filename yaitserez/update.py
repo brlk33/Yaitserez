@@ -145,8 +145,19 @@ def _registry_version(v: str) -> None:
         pass
 
 
+DETACHED = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+
+
+def relaunch_args() -> list[str]:
+    """Отдельный питон ждёт пару секунд (старое окно успеет закрыться) и запускает программу заново.
+    Без cmd: subprocess экранирует кавычки обратной косой чертой, cmd её не понимает — и перезапуск
+    молча не случался (программа после обновления просто закрывалась)."""
+    code = ("import subprocess, sys, time; time.sleep(2); "
+            f"subprocess.Popen(sys.argv[1:], cwd={ROOT!r}, creationflags={DETACHED}, close_fds=True)")
+    return [sys.executable, "-c", code, sys.executable, os.path.join(ROOT, "app.py")]
+
+
 def restart() -> None:
-    """Запустить программу заново через пару секунд (старое окно успеет закрыться) и выйти."""
-    cmd = f'ping -n 3 127.0.0.1 >nul & start "" "{sys.executable}" "{os.path.join(ROOT, "app.py")}"'
-    subprocess.Popen(["cmd", "/c", cmd], cwd=ROOT, creationflags=NO_WINDOW)
+    """Запустить программу заново и выйти."""
+    subprocess.Popen(relaunch_args(), cwd=ROOT, creationflags=DETACHED, close_fds=True)
     os._exit(0)

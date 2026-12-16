@@ -594,7 +594,7 @@ class Api:
             path = res if isinstance(res, str) else res[0]
             if not path.lower().endswith(".yaitserez"):
                 path += ".yaitserez"
-        keep = {k: v for k, v in an.items() if k not in ("proxies", "more_proxies", "_breaths", "_onsets", "_offsets")}
+        keep = {k: v for k, v in an.items() if k not in ("proxies", "more_proxies", "_breaths", "_wave", "_wave_on", "_wave_off")}
         meta = {"format": 1, "version": VERSION, "ui": ui,
                 "files": [{"path": f.path, "kind": f.kind} for f in STATE.files.values()],
                 "settings": {k: v for k, v in STATE.settings.items() if k not in ("recent_projects", "hotkeys", "learned", "style_ref")}}
