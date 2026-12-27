@@ -42,6 +42,7 @@ def find_local_model(name: str) -> str | None:
     """Ищет уже установленную модель (в первую очередь — у VoiceType), чтобы не качать вторую копию."""
     env = os.environ.get("YAITSEREZ_WHISPER")
     roots = [env] if env else []
+    roots.append(os.path.join(os.path.dirname(models_dir()), "whisper-" + name))
     for base in (r"D:\Program Files", r"C:\Program Files", r"E:\Program Files",
                  os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")):
         roots += [os.path.join(base, "VoiceType", "models", f"whisper-{name}"),

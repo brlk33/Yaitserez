@@ -203,7 +203,27 @@ const Edit = (() => {
   function rebase(oldAuto, manual, newAuto) {
     const RO = ranges(oldAuto), RM = ranges(manual);
     const removed = minus(RO, RM), added = minus(RM, RO);
+    // Keep an explicit trim anchored to source time when a fresh automatic
+    // boundary moves past it. Only transfer edges of a one-to-one match.
+    const overlaps = (a, b) => a.clip === b.clip && Math.min(a.out, b.out) - Math.max(a.in, b.in) > 0.002;
     let e = clone(newAuto);
+    for (const piece of e) {
+      const old = oldAuto.filter(o => overlaps(o, piece));
+      if (old.length !== 1) continue;
+      const before = old[0], matches = manual.filter(m => overlaps(m, before));
+      if (!matches.length) {
+        // A deleted take must not return as tiny leading and trailing slivers.
+        piece.out = piece.in;
+        continue;
+      }
+      if (matches.length !== 1 || newAuto.filter(n => overlaps(n, before)).length !== 1) continue;
+      const edited = matches[0];
+      if (oldAuto.filter(o => overlaps(o, edited)).length !== 1) continue;
+      const start = edited.in !== before.in ? edited.in : piece.in;
+      const end = edited.out !== before.out ? edited.out : piece.out;
+      if (end - start >= FRAME) { piece.in = start; piece.out = end; }
+    }
+    e = e.filter(p => p.out > p.in);
     for (const [c, a, b] of removed) e = removeSource(e, c, a, b);
     if (added.length) e = insertSource(e, added);
     // метки и зумы — с тех кусков ручного монтажа, что стоят на том же месте исходника

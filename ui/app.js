@@ -94,10 +94,10 @@ function renderAppSettings() {
   });
   renderModelCallout();
   loadRecent();
-  segControl($('#asrSeg'), [['auto', 'GigaAM-v3'], ['whisper', 'Whisper']], S.settings.asr_engine || 'auto', (v) => {
+  segControl($('#asrSeg'), [['gigaam', 'GigaAM-v3'], ['auto', LANG === 'ru' ? 'Авто' : 'Auto'], ['whisper', 'Whisper']], S.settings.asr_engine || 'auto', (v) => {
     S.settings.asr_engine = v; api('save_settings', { asr_engine: v });
   });
-  $('#asrDesc').textContent = t(S.gigaam ? 'asr_desc' : 'asr_desc_none');
+  $('#asrDesc').textContent = LANG === 'ru' ? 'Для русской речи: GigaAM-v3 без подмены. В режиме «Авто» при сбое GigaAM используется Whisper.' : 'For Russian speech: GigaAM-v3 without fallback. Auto falls back to Whisper if GigaAM fails.';
   loadLlm();
   loadLearn();
   renderStyle();
@@ -1501,7 +1501,7 @@ function replan(delay = 0) {
     replanBusy = true;
     const seq = ++replanSeq;
     try {
-      const plan = await api('replan', S.settings, S.overrides, S.wordOverrides, {});
+      const plan = await api('replan', S.settings, S.overrides, S.wordOverrides);
       if (seq === replanSeq && plan) {
         const anchor = viewAnchor();
         S.plan = plan;
@@ -3228,7 +3228,7 @@ async function loadProject(path) {
 function restoreUi(ui) {
   if (!ui) return;
   S.overrides = ui.overrides || {}; S.wordOverrides = ui.wordOverrides || {}; S.marks = ui.marks || {};
-  if (ui.manual && ui.edl && ui.edl.length) { S.manual = true; S.edl = ui.edl; S.autoEdl = ui.autoEdl || edlFromPlan(S.plan); }
+  if (ui.manual && Array.isArray(ui.edl)) { S.manual = true; S.edl = ui.edl; S.autoEdl = ui.autoEdl || edlFromPlan(S.plan); }
   renderResult(true);
   if (ui.view) TL.setView(ui.view.v0, ui.view.vd);
   if (ui.time != null) Player.seek(Math.min(ui.time, Math.max(0, S.dur - 0.05)), false);

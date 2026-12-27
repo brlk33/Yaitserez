@@ -251,6 +251,7 @@ class Wave:
 
     def __init__(self, env: np.ndarray, words: list[dict]):
         self.env = env
+        self.fallback = set()
         self.words = words        # слова этого клипа по порядку
         self.floor = float(np.percentile(env, 15)) if len(env) else -100.0
 
@@ -290,23 +291,64 @@ class Wave:
         a, b = max(0, a), min(len(self.env), b)
         return a + int(np.argmin(self.env[a:b])) if b > a + 1 else a
 
+    def _guard(self, i: int, step: int, edge=None, threshold=None) -> float:
+        """Follow speech through a truncated search window, with a bounded noise margin."""
+        word = self.words[i]
+        at = word["s" if step < 0 else "e"]
+        other = i + step
+        neighbour = self.words[other] if 0 <= other < len(self.words) else None
+        bound = at + step * 1.4
+        if neighbour:
+            limit = neighbour["e" if step < 0 else "s"]
+            bound = at + step * max(0, min(1.4, (limit - at) * step))
+        if edge is None:
+            self.fallback.add((i, step))
+            return max(0.0, at + step * min(0.08, abs(bound - at)))
+        # Search outwards only while connected. The low threshold protects
+        # unvoiced endings. Do not chase isolated clicks in the next pause.
+        room = round((bound * ENV_FPS - edge) * step)
+        if room < 2:
+            return edge / ENV_FPS
+        view = self.env[edge:edge + room] if step > 0 else self.env[max(0, edge - room):edge][::-1]
+        truncated = (edge - at * ENV_FPS) * step >= (29 if step < 0 else 49)
+        # With no truncation, extend only if sound continues at the edge.
+        # This avoids moving an otherwise clean cut to a nearby breath.
+        quiet = max(self.floor + 11, threshold - 12)
+        if not truncated and (len(view) < 2 or min(view[:2]) <= quiet):
+            return edge / ENV_FPS
+        # With a close neighbour, a low threshold can bridge the inter-word
+        # trough and pull the previous syllable into a cut. Stop at that trough.
+        if neighbour and abs(bound - at) < .35:
+            quiet = max(quiet, threshold - 3)
+        last = 0
+        if not truncated and step > 0:
+            view = view[:12]
+        for j, level in enumerate(view):
+            if j - last >= (self.GAP if truncated or step < 0 else 3):
+                break
+            if level > quiet and j and view[j - 1] > quiet:
+                last = j + 1
+        return (edge + step * last) / ENV_FPS
+
     def end(self, i: int) -> float:
         w = self.words[i]
         nx = self.words[i + 1] if i + 1 < len(self.words) else None
         s, e = self._span(i)
         thr = self._thr(s, e)
         if thr is None:
-            return w["e"]
+            return self._guard(i, 1)
         lim = min(e + 50, int(nx["s"] * ENV_FPS) + 8) if nx else e + 50
         isl = self.islands(s - 5, max(lim, s + 5), thr)
         # звук сразу за словом, который кончился до следующего слова, — это его протянутый хвост («в-в-в», «к-э»)
         ns = int(nx["s"] * ENV_FPS) if nx else e + 50
         isl = [x for x in isl if x[0] < e - 2 or (x[0] < e + 15 and x[1] < ns - 3)] or isl[:1]
         if not isl:
-            return w["e"]
+            return self._guard(i, 1)
         k = isl[-1][1]
         if nx and k >= lim - 1 and lim < e + 50:
             k = self._seam(max(s + 3, int(nx["s"] * ENV_FPS) - 12), int(nx["s"] * ENV_FPS) + 12)
+        else:
+            k = round(self._guard(i, 1, k, thr) * ENV_FPS)
         return max(k / ENV_FPS, w["s"] + 0.03)
 
     def start(self, i: int) -> float:
@@ -315,7 +357,7 @@ class Wave:
         s, e = self._span(i)
         thr = self._thr(s, e)
         if thr is None:
-            return w["s"]
+            return self._guard(i, -1)
         lim = max(s - 30, int(pv["e"] * ENV_FPS) - 8) if pv else s - 30
         isl = self.islands(min(lim, e - 5), e + 5, thr)
         isl = [x for x in isl if x[1] > s + 2] or isl[-1:]
@@ -324,10 +366,12 @@ class Wave:
                 and self.env[isl[0][0]:isl[0][1]].max() < self.env[isl[1][0]:isl[1][1]].max() - 10:
             isl.pop(0)
         if not isl:
-            return w["s"]
+            return self._guard(i, -1)
         k = isl[0][0]
         if pv and k <= lim + 1 and lim > s - 30:
             k = self._seam(int(pv["e"] * ENV_FPS) - 12, min(e - 3, int(pv["e"] * ENV_FPS) + 12))
+        else:
+            k = round(self._guard(i, -1, k, thr) * ENV_FPS)
         return min(k / ENV_FPS, w["e"] - 0.03)
 
     def sound_after(self, t: float, limit: float, thr: float) -> float:
@@ -338,6 +382,45 @@ class Wave:
 
 def effective_status(p: dict, overrides: dict) -> str:
     return overrides.get(str(p["id"]), p["auto"])
+
+
+def _protect_speech_edge(env, vad, floor, cut, limit, direction, *, fps=None, adjacent=False):
+    """Move a cut off clearly voiced audio to a nearby verified pause."""
+    if vad is None:
+        return cut
+    n = min(len(env), len(vad))
+    k = round(cut * ENV_FPS)
+    if k < 5 or k + 5 > n:
+        return cut
+    loud = max(-42.0, floor + 12.0)
+    # Only between consecutive retained words, allow a weak consonant
+    # immediately before a sustained vowel. Never relax a take boundary.
+    release = (adjacent and direction > 0 and k >= 8 and k + 14 <= n
+               and np.min(vad[k-8:k+14]) >= 200
+               and np.count_nonzero(env[k:k+14] > loud) >= 12)
+    if not release and any(np.count_nonzero((env[a:b] > loud) & (vad[a:b] >= 180)) < 3
+                           for a, b in ((k - 5, k), (k, k + 5))):
+        return cut
+    # Limit travel to the pause, not the extra samples needed to verify
+    # it. The verification window must still fit before the next range.
+    room = round((limit - cut) * direction * ENV_FPS)
+    quiet = max(-52.0, floor + 10.0)
+    for d in range(2, min(55, room - 9) + 1):
+        j = k + direction * d
+        a, b = (j, j + 9) if direction > 0 else (j - 8, j + 1)
+        if a < 0 or b > n:
+            break
+        if np.max(vad[a:b]) > 150:
+            continue
+        if np.max(env[a:b]) >= quiet and not (
+                release and np.max(env[a:b]) < quiet + 5 and np.median(env[a:b]) < quiet):
+            continue
+        edge = (j + 2 * direction) / ENV_FPS
+        if fps:
+            edge = round(edge * fps) / fps
+        if a / ENV_FPS <= edge <= b / ENV_FPS and (edge - limit) * direction <= 0:
+            return edge
+    return cut
 
 
 def word_cut_reasons(analysis: dict, settings: dict, word_overrides: dict | None = None) -> dict[int, str]:
@@ -353,7 +436,7 @@ def word_cut_reasons(analysis: dict, settings: dict, word_overrides: dict | None
         elif settings.get("cut_fillers", True) and (w["n"] in FILLERS or re.fullmatch(r"(э+|м+|хм+|а+м+|э+м+|аа+|ы+м*)(-[аэм]+)*", w["n"])):
             out[i] = "filler"
     # свой список слов и фраз
-    patterns = [[norm(x) for x in str(p).split() if norm(x)] for p in settings.get("cut_words", []) or []]
+    patterns = [[norm(x) + ("*" if x.endswith("*") else "") for x in str(p).split() if norm(x)] for p in settings.get("cut_words", []) or []]
     patterns = [p for p in patterns if p]
     if patterns:
         n = len(words)
@@ -405,8 +488,20 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
     else:
         max_pause = max(float(settings.get("max_pause", 0.5)), pos_pause + 0.02)
 
+    overrides = {str(k): v for k, v in overrides.items()}
     status = {p["id"]: effective_status(p, overrides) for p in phrases}
     cut_words = word_cut_reasons(analysis, settings, word_overrides)
+
+    keep_words = {int(k) for k, v in (word_overrides or {}).items() if v == "keep"}
+    by_id = {p["id"]: p for p in phrases}
+    for i, why in list(cut_words.items()):
+        if why != "repeat":
+            continue
+        pid = words[i]["phrase"]
+        phrase = by_id[pid]
+        if (overrides.get(str(pid)) == "main" or
+                (words[i]["cut"] == "restart" and status.get(phrase.get("review")) != "main")):
+            del cut_words[i]
 
     lows = analysis.get("low") or []
     breaths: dict[int, list] = {}
@@ -436,7 +531,7 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             k += 1
         return None
 
-    # края слов — только по волне (класс Wave), один раз на проект
+    # Поиск по волне, с запасом на случай ненадёжной огибающей.
     waves = analysis.setdefault("_wave", {})
     first_of: dict[int, int] = {}
     for i, w in enumerate(words):
@@ -459,6 +554,24 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             off_cache[i] = waves[ci].end(i - first_of[ci])
         return off_cache[i]
 
+    def connected(i: int, j: int) -> bool:
+        # Long timestamp drift can put a proposed silence cut inside a
+        # syllable. Never remove sustained voice between adjacent kept words.
+        wave = waves[words[i]["clip"]]
+        lo, hi = round(word_off(i) * ENV_FPS), round(word_on(j) * ENV_FPS)
+        if hi <= lo or hi - lo > ENV_FPS:
+            return False
+        section = wave.env[max(0, lo):hi]
+        if len(section) < 6:
+            return False
+        # Noisy camera audio can bury unvoiced consonants below the absolute
+        # gate. For closely timed words, require a real stretch of room tone.
+        if words[j]["s"] - words[i]["e"] < .15 and not breath_in(words[i]["clip"], lo / ENV_FPS, hi / ENV_FPS):
+            quiet = section < wave.floor + 6
+            if len(quiet) >= 10 and not np.any(np.convolve(quiet, np.ones(10), "valid") == 10):
+                return True
+        return float(np.mean(section > wave.floor + WAVE_FLOOR)) >= 0.5
+
     def runs_for(selected) -> list[list[int]]:
         """Непрерывные куски речи. Кусок рвётся на вырезанном слове, на паузе длиннее порога и на вдохе."""
         runs, cur = [], []
@@ -470,7 +583,7 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             if prev is not None and i == cur[-1] + 1 and w["clip"] == prev["clip"] and (
                 not remove_silence or (word_on(i) - word_off(cur[-1]) <= max_pause and not (
                     cut_breaths and breath_split and word_on(i) - word_off(cur[-1]) > pos_pause + BREATH_GAP
-                    and breath_in(w["clip"], word_off(cur[-1]), word_on(i))))
+                    and breath_in(w["clip"], word_off(cur[-1]), word_on(i)))) or connected(cur[-1], i)
             ):
                 cur.append(i)
             else:
@@ -480,6 +593,31 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
         if cur:
             runs.append(cur)
         return runs
+
+    def restart_head(run, onset, release, vad):
+        # A late transcript can put the first short word of a repeated
+        # opening on the previous take's last syllable. Require an exact
+        # repeated prefix, overlapping acoustic bounds and a separate lull.
+        i = run[0]
+        if (len(run) < 4 or len(words[i]["n"]) > 2 or release - onset < .12
+                or i in keep_words or str(words[i]["phrase"]) in overrides
+                or f'i:{words[i]["clip"]}:{i}' in (trims or {})):
+            return onset
+        following = word_on(i + 1)
+        if not .18 < following - release < .8:
+            return onset
+        prefix = [words[j]["n"] for j in run[:4]]
+        if not any(words[j]["clip"] == words[i]["clip"]
+                   and all(status[x["phrase"]] != "main" for x in words[j:i])
+                   and [x["n"] for x in words[j:j+4]] == prefix
+                   for j in range(max(0, i - 12), i - 3)):
+            return onset
+        a, b = round(release * ENV_FPS), round(following * ENV_FPS)
+        if a < 10 or b > len(vad) or np.median(vad[a-10:a]) < 180:
+            return onset
+        if np.max(vad[a+4:b]) < 100:
+            return following
+        return onset
 
     def core(run: list[int]) -> dict:
         """Ядро куска (голос по волне) и границы чистой тишины вокруг него."""
@@ -493,10 +631,63 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
         hi = word_on(run[-1] + 1) if next_w is not None else dur
         s0 = max(word_on(run[0]), 0.0)
         e0 = min(word_off(run[-1]), dur)
+        vads = analysis.get("vad") or []
+        vad = vads[ci] if ci < len(vads) else None
+
+        def speech_islands(start, end):
+            # Reject short transients and room noise in the unassigned gap.
+            return [(a / ENV_FPS, b / ENV_FPS) for a, b in wave.islands(
+                    round(start * ENV_FPS), round(end * ENV_FPS), wave.floor + WAVE_FLOOR)
+                    if b - a >= 10 and b <= len(vad) and np.median(vad[a:b]) >= 150]
+
+        if vad is not None and remove_silence:
+            if (prev_w and status[prev_w["phrase"]] != "main" and status[first["phrase"]] == "main"
+                    and run[0] - 1 not in keep_words):
+                s0 = restart_head(run, s0, lo, vad)
+            # One numeric token can cover several spoken words. Its ASR
+            # span sometimes lands entirely on the preceding or last syllable.
+            if re.search(r"\d", last["w"]) and hi - e0 > .35 and last["e"] <= e0 + .12:
+                for start, end in speech_islands(e0 + .02, min(hi - .1, e0 + 1.4)):
+                    if start - e0 > .45 or end >= hi - .11:
+                        break
+                    e0 = min(dur, end + .06)
+                # A unit spoken after a number may be labelled as the
+                # following isolated fragment. Keep a voiced release when
+                # the supposed split lies inside speech. Respect manual drops.
+                if (next_w and not words[run[-1] + 1].get("cut")
+                        and run[-1] + 1 not in cut_words and str(next_w["phrase"]) not in overrides
+                        and status[next_w["phrase"]] == "bad"
+                        and (by_id[next_w["phrase"]].get("reason") or [None])[0] == "unfinished"
+                        and len(by_id[next_w["phrase"]]["words"]) == 1
+                        and e0 > last["e"] and 0 < hi - e0 < 1):
+                    for start, end in speech_islands(e0, min(dur, hi + .9)):
+                        if start - e0 > .55 or end >= hi + .89:
+                            break
+                        e0 = min(dur, end + .06)
+            if re.search(r"\d", first["w"]) and s0 - lo > .4:
+                for start, end in reversed(speech_islands(max(lo + .1, s0 - 1.4), s0 - .02)):
+                    if s0 - end > .25 or start <= lo + .11:
+                        break
+                    s0 = start
+            # At a partial restart, late ASR can label the release of the
+            # discarded clause as the first word of the new one. Require a
+            # voiced seam, an early release and a separate, strong attack.
+            if (prev_w and prev_w.get("cut") == "restart" and run[0] - 1 in cut_words
+                    and len(run) == 1 and next_w and first["phrase"] == next_w["phrase"]
+                    and lo >= s0 - .04 and e0 < first["e"] - .2 and hi - e0 > .35):
+                j = round(s0 * ENV_FPS)
+                if j >= 6 and np.min(wave.env[j-6:j]) > wave.floor + 12:
+                    attacks = speech_islands(e0 + .04, min(hi + .25, first["e"] + .65))
+                    if attacks and attacks[0][0] <= first["e"] + .35:
+                        s0, e0 = attacks[0]
         # пауза берётся из тишины рядом; слышимый звук в ней (громкий вдох, стук, чужое слово) не захватываем
         loud = wave.floor + WAVE_FLOOR
         tail_lim = wave.sound_after(e0, min(hi, e0 + 2.0), loud)
         head_lim = min(lo, s0)
+        if remove_silence and place == "auto":
+            # Never move the head into a previous breath to fill a pause.
+            # When the tail is short, use at most a natural lead-in.
+            head_lim = max(head_lim, s0 - 0.1)
         if not remove_silence:
             # без удаления тишины: начало и конец клипа сохраняем, паузы внутри не трогаем
             if prev_w is None:
@@ -537,7 +728,10 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
         a["out"] = a["ve"] + tail
         b["in"] = b["vs"] - head
 
-    def place_ranges(ranges: list[dict], sequence: bool):
+    video = next((c for c in clips if not c.get("audio_only") and c.get("fps_num")), None)
+    fps = video["fps_num"] / (video.get("fps_den") or 1) if video else None
+
+    def place_ranges(ranges: list[dict], sequence: bool, *, protect=False):
         for r in ranges:
             r["in"], r["out"] = r["s0"], r["e0"]
         for k, r in enumerate(ranges):
@@ -559,7 +753,48 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
                     a["out"] = b["in"] = b["vs"]  # пауза и так не длиннее заданной — не режем
                 else:
                     distribute(a, b)
+        # Quantize the automatic **source** cuts once, on the XML sequence grid.
+        # Apply user deltas afterwards. Never quantize a saved manual EDL here.
+        for r in ranges:
+            if pause >= 0 and remove_silence:
+                # A seam against an excluded word may not have spare room.
+                r["in"] = min(r["in"], max(r["hl"], r["vs"] - 0.04))
+                r["out"] = max(r["out"], min(r["tl"], r["ve"] + 0.04))
+            if fps:
+                for key in ("in", "out"):
+                    r[key] = round(r[key] * fps) / fps
         # ручная подрезка краёв: поправка к автоматике, переживает смену настроек
+        if protect and remove_silence and pause >= 0:
+            all_vad = analysis.get("vad") or []
+            for k, r in enumerate(ranges):
+                ci = r["clip"]
+                wave = waves[ci]
+                vad = all_vad[ci] if ci < len(all_vad) else None
+                prev = ranges[k - 1] if k else None
+                nxt = ranges[k + 1] if k + 1 < len(ranges) else None
+                for side, ix, direction, neighbor, other in (
+                    ("in", r["lo"], -1, prev, "out"),
+                    ("out", r["hi"], 1, nxt, "in"),
+                ):
+                    if (str(words[ix]["phrase"]) in overrides
+                            or str(ix) in (word_overrides or {}) or ix in (word_overrides or {})
+                            or f'{side[0]}:{ci}:{ix}' in (trims or {})):
+                        continue
+                    limit = (neighbor[other] if neighbor and neighbor["clip"] == ci
+                             else 0.0 if direction < 0 else clips[ci]["duration"])
+                    adjacent = bool(neighbor and neighbor["clip"] == ci
+                                    and ix + direction == neighbor["lo" if direction > 0 else "hi"])
+                    # Do not undo a word deletion (including fillers) or
+                    # a manual phrase exclusion by extending its neighbor.
+                    j = ix + direction
+                    if 0 <= j < len(words) and words[j]["clip"] == ci:
+                        excluded = words[j]
+                        if (cut_words.get(j) not in (None, "repeat")
+                                or overrides.get(str(excluded["phrase"])) in ("alt", "bad")):
+                            bound = excluded["s" if direction > 0 else "e"]
+                            limit = min(limit, bound) if direction > 0 else max(limit, bound)
+                    r[side] = _protect_speech_edge(wave.env, vad, wave.floor, r[side], limit,
+                                                   direction, fps=fps, adjacent=adjacent)
         for r in ranges:
             if trims and "lo" in r:
                 r["in"] += float(trims.get(f"i:{r['clip']}:{r['lo']}", 0.0))
@@ -569,10 +804,11 @@ def build_plan(analysis: dict, settings: dict, overrides: dict, word_overrides: 
             r["out"] = round(min(clips[r["clip"]]["duration"], max(r["out"], r["in"] + 0.05)), 3)
 
     has_words = {w["clip"] for w in words}
-    main_sel = [i for i, w in enumerate(words) if status[w["phrase"]] == "main"]
+    main_sel = [i for i, w in enumerate(words) if status[w["phrase"]] == "main" or
+                (i in keep_words and str(w["phrase"]) not in overrides)]
     main_ranges = [core(r) for r in runs_for(main_sel)]
     main_ranges.sort(key=lambda r: (r["clip"], r["s0"]))
-    place_ranges(main_ranges, True)
+    place_ranges(main_ranges, True, protect=True)
     if settings.get("keep_silent_clips", True):
         for ci, c in enumerate(clips):
             if ci not in has_words:

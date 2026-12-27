@@ -186,10 +186,60 @@ def _track(items: list[str], channels: int) -> str:
             f"<enabled>TRUE</enabled><locked>FALSE</locked>{''.join(items)}</track>")
 
 
+def _frame_ranges(items, clips, fps, alt_gap):
+    """Quantize absolute preview boundaries once, before splitting sync sections.
+
+    Source times and timeline positions have different origins. Balance the
+    rounding error across both source edges, keeping the allocated length.
+    Never mutate the preview or the saved manual EDL.
+    """
+    cursor = 0.0
+    in_alts = False
+    for item in items:
+        if item["kind"] == "alt" and not in_alts:
+            if cursor:
+                cursor += alt_gap
+            in_alts = True
+        # Older plans omit t. Newer plans can carry intentional gaps.
+        start = item.get("t", cursor)
+        if abs(start - cursor) < .000501:
+            start = cursor  # plan positions are stored to milliseconds
+        duration = item["out"] - item["in"]
+        if duration <= 0:
+            continue
+        cursor = start + duration
+        at = round(round(start * fps, 8))
+        length = round(round(cursor * fps, 8)) - at
+        if length <= 0:
+            continue
+        center = (item["in"] + item["out"]) * fps / 2
+        last = round(clips[item["clip"]]["duration"] * fps)
+        first = max(0, min(round(center - length / 2), last - length))
+        shift = first / fps - item["in"]
+        yield {**item, "_frame": at, "in": first / fps, "out": (first + length) / fps,
+               "scr": [[i, s + shift] for i, s in item.get("scr") or []]}
+
+
 def _edited_audio(main, clips, mics, files, tb, ntsc, fps, F, out_dir="."):
     """Encode independent audio edits and native constant-power transitions on A1."""
-    cuts, positions, fades = [0], [], [None] * len(main)
-    cursor = 0
+    # A J/L edit cannot cross an empty stretch of the sequence.
+    groups = []
+    for item in main:
+        if not groups or item["_frame"] != end:
+            groups.append([])
+        groups[-1].append(item)
+        end = item["_frame"] + F(item["out"]) - F(item["in"])
+    tracks, channels = [], set()
+    for i, group in enumerate(groups):
+        rows, used = _audio_group(group, clips, mics, files, tb, ntsc, fps, F, out_dir, i)
+        tracks.extend(rows)
+        channels.update(used)
+    return tracks, channels
+
+
+def _audio_group(main, clips, mics, files, tb, ntsc, fps, F, out_dir, group):
+    cursor = main[0]["_frame"]
+    cuts, positions, fades = [cursor], [], [None] * len(main)
     for item in main:
         a, b = F(item["in"]), F(item["out"])
         positions.append((cursor, a, b))
@@ -245,7 +295,7 @@ def _edited_audio(main, clips, mics, files, tb, ntsc, fps, F, out_dir="."):
         nominal, a, _ = positions[i]
         shift = a - nominal
         sync = clip["sync"]
-        source = mics[sync["mic"]] if sync["ok"] else _voice_source(clip, out_dir)
+        source = _voice_source(mics[sync["mic"]] if sync["ok"] else clip, out_dir)
         if source.get("has_audio"):
             channels.add(source.get("channels") or 2)
             local = sync_sections(clip, (start + shift) / fps, (end + shift) / fps) if sync["ok"] else [
@@ -259,7 +309,7 @@ def _edited_audio(main, clips, mics, files, tb, ntsc, fps, F, out_dir="."):
                     continue
                 t0, t1 = left - shift, right - shift
                 result.append(
-                    f'<clipitem id="clipitem-edit-a{i}-{j}"><name>{escape(source["name"])}</name><enabled>TRUE</enabled>'
+                    f'<clipitem id="clipitem-edit-a{group}-{i}-{j}"><name>{escape(source["name"])}</name><enabled>TRUE</enabled>'
                     f"<duration>{F(source['duration'])}</duration>{_rate(tb, ntsc)}"
                     f"<start>{-1 if incoming and t0 == start else t0}</start>"
                     f"<end>{-1 if outgoing and t1 == end else t1}</end>"
@@ -292,7 +342,8 @@ def export(path: str, analysis: dict, plan: dict, settings: dict, name: str = "Y
         return int(round(t * fps))
 
     v_items, a_mic, a_cam = [], [], []
-    main = [it for it in plan["timeline"] if it["kind"] == "main" and F(it["out"]) > F(it["in"])]
+    ranges = list(_frame_ranges(plan["timeline"], clips, fps, float(settings.get("alt_gap", 3.0))))
+    main = [it for it in ranges if it["kind"] == "main"]
     separate_audio = any(it.get("audio") for it in main[1:])
     out_dir = os.path.dirname(os.path.abspath(path))
     edit_tracks, edit_channels = (_edited_audio(main, clips, mics, files, tb, ntsc, fps, F, out_dir)
@@ -301,7 +352,7 @@ def export(path: str, analysis: dict, plan: dict, settings: dict, name: str = "Y
     screens = analysis.get("screens") or []
     dynamic_screens = any(s.get("sync_points") for s in screens)
     timeline = []
-    for item in plan["timeline"]:
+    for item in ranges:
         clip = clips[item["clip"]]
         for a, b, offset in sync_sections(clip, item["in"], item["out"]):
             if screens and clip["sync"].get("ok") and (dynamic_screens or clip.get("sync_points")):
@@ -309,7 +360,8 @@ def export(path: str, analysis: dict, plan: dict, settings: dict, name: str = "Y
             else:
                 parts = [(a, b, [[i, t + a - item["in"]] for i, t in item.get("scr") or []])]
             for start, end, scr in parts:
-                timeline.append(({**item, "in": start, "out": end, "scr": scr}, offset))
+                at = item["_frame"] + F(start) - F(item["in"])
+                timeline.append(({**item, "_frame": at, "in": start, "out": end, "scr": scr}, offset))
     scr_on = "TRUE" if settings.get("screen_enabled", False) else "FALSE"
     used = {s[0] for it, _ in timeline for s in it["scr"]}
     srcs = []
@@ -341,17 +393,12 @@ def export(path: str, analysis: dict, plan: dict, settings: dict, name: str = "Y
     markers = []
     pos = 0
     n = 0
-    alt_started = False
     for item, offset in timeline:
         clip = clips[item["clip"]]
         src_in, src_out = F(item["in"]), F(item["out"])
         if src_out <= src_in:
             continue
-        # таймлайн — в целых кадрах; позиция берётся из накопленных кадров, чтобы не было дыр
-        if item["kind"] == "alt" and not alt_started:
-            alt_started = True
-            pos += F(float(settings.get("alt_gap", 3.0))) if (v_items or a_mic) else 0
-        start = pos
+        start = item["_frame"]
         end = start + (src_out - src_in)
         pos = end
         n += 1
@@ -363,8 +410,9 @@ def export(path: str, analysis: dict, plan: dict, settings: dict, name: str = "Y
         mic_xml = None
         audio_edited = separate_audio and item["kind"] == "main"
         if has_mic and not audio_edited:
-            mic = mics[sync["mic"]]
-            m_in = F(item["in"] + offset)
+            mic = _voice_source(mics[sync["mic"]], out_dir)
+            # Round the offset once per sync section, as for J/L cuts.
+            m_in = src_in + F(offset)
             m_out = m_in + (src_out - src_in)
             if m_in >= 0 and m_out <= F(mic["duration"]) + 1:
                 links.append((mid, "audio", 1, edited_clip_count + len(a_mic) + 1))
@@ -413,12 +461,12 @@ def export(path: str, analysis: dict, plan: dict, settings: dict, name: str = "Y
                 continue
             # та же нарезка с дополнительной дорожки: тот же момент по времени микрофона
             sc = screens[scr[0]]
-            s_in = s_in0 = F(scr[1])
+            s_in = s_in0 = src_in + F(scr[1] - item["in"])
             s_start, s_out = start, s_in + (src_out - src_in)
             if s_in < 0:  # запись экрана началась позже начала куска
                 s_start, s_in = start - s_in, 0
             s_out = min(s_out, F(sc["duration"]))
-            if s_out - s_in > 1:
+            if s_out > s_in:
                 t = sc.get("track", 0)
                 s_end = s_start + (s_out - s_in)
                 base = f"clipitem-s{n}-{scr[0]}"

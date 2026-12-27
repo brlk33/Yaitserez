@@ -301,7 +301,7 @@ def refresh_sync_waves(an: dict):
         mic = an["mics"][clip["sync"]["mic"]]
         key = pipeline.sync_wave_key(clip, mic)
         if clip.get("wave_sync") != key:
-            set_wave_peaks(an, i, pipeline.sync_wave(clip, mic))
+            set_wave_peaks(an, i, pipeline.refresh_cut_audio(an, i, clip, mic))
             clip["wave_sync"] = key
 
 
@@ -327,9 +327,9 @@ def plan_from_edl(an: dict, auto: dict, edl: list, settings: dict) -> dict:
     timeline, t = [], 0.0
     for it in edl:
         c, a, b = int(it["clip"]), float(it["in"]), float(it["out"])
-        if b - a <= 0.02:
+        if b <= a:
             continue
-        timeline.append({"clip": c, "in": round(a, 3), "out": round(b, 3), "t": round(t, 3), "kind": "main",
+        timeline.append({"clip": c, "in": a, "out": b, "t": t, "kind": "main",
                          "phrases": list(it.get("phrases") or []), "lab": it.get("lab"), "z": it.get("z"),
                          "audio": it.get("audio"), "vol": it.get("vol"), "lvl": it.get("lvl")})
         t += b - a
@@ -349,10 +349,13 @@ def plan_from_edl(an: dict, auto: dict, edl: list, settings: dict) -> dict:
 
 class Api:
     def init(self):
-        from yaitserez.transcribe import find_local_model, preload
+        from yaitserez.transcribe import find_local_model, gigaam_available, preload
 
         local = find_local_model(STATE.settings["model"])
-        if STATE.model_state != "ready":
+        giga = gigaam_available()
+        if STATE.settings.get("asr_engine") == "gigaam":
+            STATE.model_state = "ready" if giga and STATE.settings.get("language") == "ru" else "error"
+        elif STATE.model_state != "ready":
             STATE.model_state = "loading"
 
             def done(err):
@@ -368,7 +371,7 @@ class Api:
             "settings": STATE.settings,
             "version": VERSION,
             "model": "VoiceType" if local else None,
-            "gigaam": __import__("yaitserez.transcribe", fromlist=["x"]).gigaam_available(),
+            "gigaam": giga,
             "files": [file_public(k, v) for k, v in STATE.files.items()],
             "startupProject": startup_project,
         }
@@ -595,7 +598,7 @@ class Api:
             if not path.lower().endswith(".yaitserez"):
                 path += ".yaitserez"
         keep = {k: v for k, v in an.items() if k not in ("proxies", "more_proxies", "_breaths", "_wave", "_wave_on", "_wave_off")}
-        meta = {"format": 1, "version": VERSION, "ui": ui,
+        meta = {"format": 1, "version": VERSION, "ui": ui, "trims": STATE.trims,
                 "files": [{"path": f.path, "kind": f.kind} for f in STATE.files.values()],
                 "settings": {k: v for k, v in STATE.settings.items() if k not in ("recent_projects", "hotkeys", "learned", "style_ref")}}
         tmp = path + ".tmp"
@@ -637,6 +640,7 @@ class Api:
         if missing:
             return {"error": L("Не найдены исходники: ", "Source files not found: ") + ", ".join(os.path.basename(m) for m in missing[:4])}
         try:
+            pipeline.ensure_streams(an)
             refresh_sync_waves(an)
         except (OSError, RuntimeError) as e:
             return {"error": L(f"Не удалось обновить звуковую волну: {e}", f"Could not refresh the audio waveform: {e}")}
@@ -648,7 +652,7 @@ class Api:
         ui = meta.get("ui") or {}
         STATE.overrides = {str(k): v for k, v in (ui.get("overrides") or {}).items()}
         STATE.word_overrides = {str(k): v for k, v in (ui.get("wordOverrides") or {}).items()}
-        STATE.trims = {}
+        STATE.trims = dict(meta.get("trims") or {})
         STATE.class_key = None
         for k in ("remove_silence", "pause", "cut_breaths", "breath_sens", "breath_mode", "drop_bad_takes",
                   "takes_strictness", "keep_alternates", "cut_profanity", "cut_fillers", "cut_words", "language"):
@@ -658,7 +662,6 @@ class Api:
 
         def on_proxy(i, n, total, err, light=False):
             push("proxyReady", {"clip": i, "done": n, "total": total, "error": err, "light": light})
-        pipeline.ensure_streams(an)
         an["proxies"] = pipeline.ProxyQueue(an["clips"], an["mics"], on_proxy, lambda: False,
                                             light=STATE.settings.get("preview_quality") == "light")
         STATE.analysis = an
@@ -777,7 +780,7 @@ class Api:
             finally:
                 from yaitserez import llm
                 llm.SERVER.stop()
-                if use_llm:
+                if use_llm and STATE.settings.get("asr_engine") != "gigaam":
                     tr.preload(STATE.settings["model"])
                 LEARN["busy"] = False
 
@@ -924,7 +927,7 @@ class Api:
         updated = {**clip, "sync_points": sorted(clean, key=lambda p: p["start"])}
         mic = an["mics"][clip["sync"]["mic"]]
         try:
-            peaks = pipeline.sync_wave(updated, mic)
+            peaks = pipeline.refresh_cut_audio(an, clip_index, updated, mic)
             key = pipeline.sync_wave_key(updated, mic)
         except (RuntimeError, OSError):
             return False
@@ -961,7 +964,7 @@ class Api:
         if not path.lower().endswith(".xml"):
             path += ".xml"
         plan = cutter.build_plan(an, STATE.settings, STATE.overrides, STATE.word_overrides, STATE.trims)
-        if edl:
+        if edl is not None:
             plan = plan_from_edl(an, plan, edl, STATE.settings)
         xmlexport.export(path, an, plan, STATE.settings, name=f"{name} — Yaitserez")
         return path

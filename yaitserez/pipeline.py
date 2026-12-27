@@ -23,14 +23,15 @@ def _sync_record(result):
 
 def aligned_audio(clip: dict, mic: dict, sr: int = 16000) -> np.ndarray:
     """Place the microphone on the source-video clock before analyzing speech."""
+    stream = mic.get("voice")
     if not clip.get("sync_points"):
-        return load_audio(mic["path"], sr, clip["sync"]["offset"], clip["duration"])
+        return load_audio(mic["path"], sr, clip["sync"]["offset"], clip["duration"], stream=stream)
     result = np.zeros(round(clip["duration"] * sr), dtype=np.float32)
     for start, end, offset in sync_sections(clip, 0, clip["duration"]):
         left, right = round(start * sr), round(end * sr)
         if right <= left:
             continue
-        audio = load_audio(mic["path"], sr, left / sr + offset, (right - left) / sr)
+        audio = load_audio(mic["path"], sr, left / sr + offset, (right - left) / sr, stream=stream)
         count = min(right - left, len(audio))
         result[left:left + count] = audio[:count]
     return result
@@ -149,7 +150,7 @@ _mic_preview_lock = threading.Lock()
 def microphone_preview(mic: dict) -> str:
     """Return browser-compatible audio on the original microphone time axis."""
     path = mic["path"]
-    if os.path.splitext(path)[1].lower() in BROWSER_AUDIO:
+    if os.path.splitext(path)[1].lower() in BROWSER_AUDIO and not mic.get("voice"):
         return path
     target = os.path.join(cache_dir(), "syncmic_" + _key(_file_sig(path), 1) + ".m4a")
     with _mic_preview_lock:
@@ -216,8 +217,26 @@ def aligned_preview(clip: dict, mic: dict) -> str:
 
 
 def sync_wave_key(clip: dict, mic: dict) -> str:
-    return _key("aligned-wave-1", _file_sig(mic["path"]), clip["duration"],
+    return _key("aligned-wave-2", _file_sig(mic["path"]), clip["duration"],
                 clip["sync"]["offset"], clip.get("sync_points") or [])
+
+
+def refresh_cut_audio(analysis: dict, index: int, clip: dict, mic: dict) -> bytes:
+    """Replace display and planning features together after a sync edit."""
+    audio = aligned_audio(clip, mic)
+    env = cutter.envelope(audio)
+    vad = cutter.voice_prob(audio)
+    features = {"env": env, "thr": cutter.speech_threshold(env), "low": cutter.lowband(audio),
+                "vad": vad, "per": None if vad is not None else cutter.periodicity(audio)}
+    peaks = cutter.peaks(audio)
+    for key, value in features.items():
+        values = analysis.setdefault(key, [])
+        while len(values) <= index:
+            values.append(None)
+        values[index] = value
+    for key in ("_wave", "_wave_on", "_wave_off", "_breaths"):
+        analysis.pop(key, None)
+    return peaks
 
 
 def sync_wave(clip: dict, mic: dict) -> bytes:
@@ -266,7 +285,7 @@ class ProxyQueue:
                 continue
             if c.get("direct"):
                 c["video_src"] = c["path"]
-                if mic is not None and os.path.splitext(mic["path"])[1].lower() in BROWSER_AUDIO:
+                if mic is not None and not mic.get("voice") and os.path.splitext(mic["path"])[1].lower() in BROWSER_AUDIO:
                     # запись микрофона браузер играет сам: смещение синхронизации учитывает плеер
                     c["audio_src"] = mic["path"]
                     c["audio_offset"] = s["offset"]
@@ -391,6 +410,12 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
             c["audio_only"] = True
             c["direct"] = os.path.splitext(c["path"])[1].lower() in BROWSER_AUDIO
 
+    # The same explicitly selected voice stream must drive sync, caches,
+    # recognition, boundary refinement and preview, including on reanalysis.
+    for info in videos + mics + (screens or []):
+        if info.has_audio and len(info.audio_channels or []) > 1:
+            set_voice(info.path, info.voice or 0)
+
     # 1. синхронизация
     progress("sync", 0.0, L("Ищу совпадения звука", "Matching audio"))
     screens = order_videos([v for v in (screens or []) if v.has_video])
@@ -439,7 +464,14 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
     lang = settings.get("language", "ru")
     need_speech = settings.get("remove_silence", True) or settings.get("drop_bad_takes", True)
     # русская речь — GigaAM-v3 (точнее Whisper, с пунктуацией и временем слов), если он есть; иначе Whisper
-    use_giga = lang == "ru" and settings.get("asr_engine", "auto") != "whisper" and tr.gigaam_available()
+    strict_giga = settings.get("asr_engine") == "gigaam"
+    if need_speech and strict_giga and lang != "ru":
+        raise RuntimeError(L("Для GigaAM-v3 выберите русский язык или явно выберите Whisper.",
+                             "Select Russian for GigaAM-v3 or explicitly select Whisper."))
+    use_giga = need_speech and lang == "ru" and settings.get("asr_engine", "auto") != "whisper" and tr.gigaam_available()
+    if need_speech and strict_giga and not use_giga:
+        raise RuntimeError(L("GigaAM-v3 недоступен. Проверьте VoiceType или явно выберите Whisper в настройках.",
+                             "GigaAM-v3 unavailable. Check VoiceType or explicitly select Whisper in Settings."))
     engine = "gigaam-v3" if use_giga else model
 
     def source(c):
@@ -451,7 +483,7 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
                 sig += "@" + _key(s["offset"], c["sync_points"])
             return lambda: aligned_audio(c, mic), sig
         if c["has_audio"]:
-            return lambda: load_audio(c["path"], 16000), "cam"
+            return lambda: load_audio(c["path"], 16000, stream=c.get("voice")), "cam"
         return lambda: np.zeros(int(c["duration"] * 16000), dtype=np.float32), "none"
 
     total_dur = sum(c["duration"] for c in clips) or 1.0
@@ -498,10 +530,15 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
                 except Cancelled:
                     raise
                 except Exception as e:  # noqa: BLE001 — не вышло — распознаём Whisper
+                    if strict_giga:
+                        raise RuntimeError(L("GigaAM-v3 не завершил распознавание. Whisper не запускался. Повторите попытку или выберите Whisper в настройках.",
+                                             "GigaAM-v3 did not finish. Whisper was not started. Retry or select Whisper in Settings.")) from e
                     progress("speech", base, L(f"GigaAM недоступен ({e}), распознаю Whisper", f"GigaAM unavailable ({e}), using Whisper"))
                     use_giga, engine = False, model
                     wc = os.path.join(cache_dir(), "words_" + _key(_file_sig(c["path"]), src_sig, engine, lang, 4) + ".json")
             if ws is None:
+                if strict_giga:
+                    raise RuntimeError(L("GigaAM-v3 не вернул результат.", "GigaAM-v3 returned no result."))
                 ws = tr.transcribe(
                     audio, model, lang,
                     status=lambda m, base=base: progress("speech", base, m),
@@ -540,7 +577,8 @@ def analyze(videos: list[MediaInfo], mics: list[MediaInfo], settings: dict, prog
                 progress("takes", 1.0, L(f"Смысловой разбор недоступен: {e}", f"Meaning analysis unavailable: {e}"))
             finally:
                 llm.SERVER.stop()
-                tr.preload(model)
+                if not strict_giga:
+                    tr.preload(model)
     progress("takes", 1.0, L(f"Найдено фраз: {len(phrases)}", f"Phrases found: {len(phrases)}"))
 
     return {"clips": clips, "mics": mic_list, "words": words, "phrases": phrases, "env": envs, "thr": thrs,
@@ -783,7 +821,8 @@ def reanalyze(analysis: dict, ids: list[int], settings: dict, progress=None, can
                           need=tuple(s & {p["id"] for p in sub} for s in takes.llm_needed(analysis["words"], phrases)))
     finally:
         llm.SERVER.stop()
-        tr.preload(settings.get("model", "large-v3-turbo"))
+        if settings.get("asr_engine") != "gigaam":
+            tr.preload(settings.get("model", "large-v3-turbo"))
     if cancelled():
         raise Cancelled()
     keep = set(ids)
